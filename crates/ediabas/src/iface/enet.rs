@@ -649,15 +649,18 @@ impl EnetInterface {
         let wire = match self.open_tcp(ip, port) {
             Ok(s) => match secure {
                 Some(roots) => self.start_tls(s, ip, roots)?,
-                None => Ok(Wire::Tcp(s)),
+                None => Ok(Some(Wire::Tcp(s))),
             },
             Err(e) => Err(e.to_string()),
         };
         let opened = wire.and_then(|w| {
-            Diag::start(w, self.rx.clone(), self.doip, tester.into()).map_err(|e| e.to_string())
+            w.map(|w| Diag::start(w, self.rx.clone(), self.doip, tester.into()))
+                .transpose()
+                .map_err(|e| e.to_string())
         });
         match opened {
-            Ok(d) => self.diag = Some(d),
+            // without a stream the first request fails
+            Ok(d) => self.diag = d,
             Err(e) => {
                 self.log(|| format!("InterfaceConnect exception: {e}"));
                 self.disconnect_net(reconnect);
@@ -780,20 +783,21 @@ impl EnetInterface {
         Ok(trust)
     }
 
-    /// `CreateBcSslStream`, `CreateSslStream`; the inner error is one that is only logged
+    /// `CreateBcSslStream`, `CreateSslStream`; the inner error is one that is only logged.
+    /// `None`: the vehicle does not answer.
     fn start_tls(
         &mut self,
         socket: TcpStream,
         ip: Ipv4Addr,
         roots: &[pki::Cert],
-    ) -> Result<std::result::Result<Wire, String>> {
+    ) -> Result<std::result::Result<Option<Wire>, String>> {
         let bouncy_castle = self.set.bouncy_castle;
         let cancel = &self.rx.cancel;
         let r = TlsStream::connect(socket, ip.into(), roots, cancel, bouncy_castle, |t| {
             self.session.log.ifh(|| t)
         });
         let e = match r {
-            Ok(s) => return Ok(Ok(Wire::Tls(s))),
+            Ok(s) => return Ok(Ok(Some(Wire::Tls(s)))),
             Err(e) => e,
         };
         if bouncy_castle {
@@ -805,6 +809,7 @@ impl EnetInterface {
             self.session.tolerate(code)?;
         } else if matches!(&e, TlsError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut) {
             self.log(|| "*** CreateSslStream auth timeout".into());
+            return Ok(Ok(None));
         }
         Ok(Err(e.to_string()))
     }
