@@ -1,0 +1,145 @@
+//! The typed layer with a small SGBD and its simulation (`tools/make_fixture.py`).
+
+use ediabas::api::{Builder, ResultError};
+use ediabas::iface::obd::LineFeatures;
+use ediabas::{Ediabas, ErrorCode, Interface, Port, Result, ResultType};
+
+const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+
+fn builder() -> Builder {
+    Ediabas::builder().ecu_path(DATA).simulation(DATA)
+}
+
+fn open() -> Result<Ediabas> {
+    let mut ed = builder().build()?;
+    ed.resolve_sgbd_file("fixture")?;
+    Ok(ed)
+}
+
+#[test]
+fn reads_typed_values() -> Result<()> {
+    let mut ed = open()?;
+    let r = ed.job("VALUES").run()?;
+    assert_eq!(r.get::<u8>("byte")?, 200);
+    assert_eq!(r.get::<i32>("BYTE")?, 200);
+    assert_eq!(r.get::<i8>("CHAR")?, -2);
+    assert_eq!(r.get::<u32>("DWORD")?, u32::MAX);
+    assert_eq!(r.get::<i64>("LONG")?, -1);
+    assert_eq!(r.get::<f64>("REAL")?, 1.5);
+    assert_eq!(r.get::<&str>("TEXT")?, "äbc");
+    assert_eq!(r.get::<String>("TEXT")?, "äbc");
+    let system = r.system().expect("system results");
+    assert_eq!(system.get::<&str>("JOBNAME")?, "VALUES");
+    Ok(())
+}
+
+#[test]
+fn explains_unreadable_values() -> Result<()> {
+    let mut ed = open()?;
+    let r = ed.job("VALUES").run()?;
+    assert_eq!(
+        r.get::<i8>("NIX"),
+        Err(ResultError::Missing("NIX".to_string()))
+    );
+    let e = r.get::<i8>("BYTE").unwrap_err();
+    assert_eq!(e.to_string(), "Result 'BYTE' (TypeB) does not fit into i8");
+    assert!(r.get::<u32>("LONG").is_err());
+    assert!(r.get::<f64>("BYTE").is_err());
+    assert!(matches!(
+        r.get::<&[u8]>("TEXT"),
+        Err(ResultError::Type {
+            found: ResultType::S,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn passes_arguments() -> Result<()> {
+    let mut ed = open()?;
+    let r = ed.job("ECHO").arg("ä").arg(12).run()?;
+    assert_eq!(r.get::<&[u8]>("DATA")?, b"\xe4;12");
+    let r = ed.job("ECHO").binary_arg([0, 59, 255]).run()?;
+    assert_eq!(r.get::<Vec<u8>>("DATA")?, [0, 59, 255]);
+    let r = ed.job("ECHO").run()?;
+    assert_eq!(r.get::<&[u8]>("DATA")?, b"");
+    assert!(ed.job("ECHO").arg("a;b").run().is_err());
+    Ok(())
+}
+
+#[test]
+fn requests_apply_to_one_job() -> Result<()> {
+    let mut ed = open()?;
+    let r = ed.job("WANTED").result("b").run()?;
+    assert!(r.get::<u8>("A").is_err());
+    assert_eq!(r.get::<u8>("B")?, 2);
+    let r = ed.job("WANTED").run()?;
+    assert_eq!((r.get::<u8>("A")?, r.get::<u8>("B")?), (1, 2));
+    assert!(ed.job("WANTED").result("A;B").run().is_err());
+    Ok(())
+}
+
+#[test]
+fn separates_result_sets() -> Result<()> {
+    let mut ed = open()?;
+    let r = ed.job("SETS").run()?;
+    let n: Vec<u8> = r.sets().map(|s| s.get("N")).collect::<Result<_, _>>()?;
+    assert_eq!(n, [1, 2]);
+    assert_eq!(r.get::<u8>("LAST")?, 1);
+    let names = |i| r.sets().nth(i).map(|s| s.iter().count());
+    assert_eq!((names(0), names(1), names(2)), (Some(1), Some(2), None));
+    Ok(())
+}
+
+#[test]
+fn talks_to_the_simulation() -> Result<()> {
+    let mut ed = open()?;
+    let request = [0x83, 0x12, 0xF1, 0x22, 0x10, 0x00];
+    let r = ed.job("SEND").binary_arg(request).run()?;
+    let answer: &[u8] = r.get("ANSWER")?;
+    assert_eq!(answer[..7], [0x84, 0xF1, 0x12, 0x62, 0x10, 0x00, 0x2A]);
+    let e = ed.job("SEND").binary_arg([0x01]).run().unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::ifh(9)));
+    Ok(())
+}
+
+#[test]
+fn translates_settings() -> Result<()> {
+    let port = |p| -> Result<Option<String>> {
+        let ed = builder().interface(Interface::Obd(p)).build()?;
+        Ok(ed.config("ObdComPort").map(String::from))
+    };
+    let text = |s: &str| Some(s.to_string());
+    assert_eq!(port(Port::Configured)?, None);
+    assert_eq!(port(Port::Serial("COM3".into()))?, text("COM3"));
+    assert_eq!(
+        port(Port::Bluetooth("/dev/rfcomm0".into()))?,
+        text("BLUETOOTH:/dev/rfcomm0")
+    );
+    assert_eq!(
+        port(Port::DeepObdWifi("10.0.0.1:23".into()))?,
+        text("DEEPOBDWIFI:10.0.0.1:23")
+    );
+    assert_eq!(
+        port(Port::Elm327Wifi("10.0.0.1".into()))?,
+        text("ELM327WIFI:10.0.0.1")
+    );
+    let name = |i| -> Result<Option<String>> {
+        let ed = builder().interface(i).config("RetryComm", "0").build()?;
+        assert_eq!(ed.config("RetryComm"), Some("0"));
+        Ok(ed.config("Interface").map(String::from))
+    };
+    assert_eq!(name(Interface::default())?, text("STD:OBD"));
+    assert_eq!(name(Interface::Edic(Port::Configured))?, text("EDIC"));
+    assert_eq!(name(Interface::Ads(Port::Configured))?, text("ADS"));
+    assert_eq!(name(Interface::Enet(None))?, text("ENET"));
+    let enet = Interface::Enet(text("10.0.0.2"));
+    let ed = builder().interface(enet.clone()).build()?;
+    assert_eq!(ed.config("EnetRemoteHost"), Some("10.0.0.2"));
+    let wrong = builder()
+        .interface(enet)
+        .line_features(LineFeatures::default());
+    assert!(wrong.build().is_err());
+    Ok(())
+}

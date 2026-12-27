@@ -1,0 +1,4 @@
+crates/ediabas/src/tables.rs linguist-generated
+proofs/src/reference.rs linguist-generated
+*.prg binary
+*.sim -text

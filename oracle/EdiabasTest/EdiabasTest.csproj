@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Reference oracle: the ORIGINAL, unmodified C# sources, compiled for Linux. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>preview</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <NoWarn>$(NoWarn);CA1416;SYSLIB0014;SYSLIB0039;SYSLIB0057;CS0618;CS0649;CS0169;CS0414;CS0067</NoWarn>
+    <Lib>$(EdiabasUpstream)/EdiabasLib/EdiabasLib</Lib>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Lib)/*.cs" Exclude="$(Lib)/*Android.cs;$(Lib)/BtLeGattSpp.cs" />
+    <Compile Include="$(EdiabasUpstream)/EdiabasLib/EdiabasTest/Program.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.0" />
+    <PackageReference Include="Mono.Options" Version="6.12.0.148" />
+  </ItemGroup>
+</Project>

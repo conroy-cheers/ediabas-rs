@@ -1,0 +1,1848 @@
+enum RegisterType RegAb=0 RegI=1 RegL=2 RegF=3 RegS=4
+method Flags.UpdateFlags(UInt32,UInt32) static=False
+locals UInt32 UInt32
+0 ldarg.2
+1 ldc.i4.1
+2 sub
+3 switch 26 40 64 54
+24 br.s 64
+26 ldc.i4 255
+31 stloc.0
+32 ldc.i4 128
+37 stloc.1
+38 br.s 80
+40 ldc.i4 65535
+45 stloc.0
+46 ldc.i4 32768
+51 stloc.1
+52 br.s 80
+54 ldc.i4.m1
+55 stloc.0
+56 ldc.i4 -2147483648
+61 stloc.1
+62 br.s 80
+64 ldstr ""
+69 ldstr ""
+74 newobj ArgumentOutOfRangeException..ctor(String,String)
+79 throw
+80 ldarg.0
+81 ldarg.1
+82 ldloc.0
+83 and
+84 ldc.i4.0
+85 ceq
+87 stfld Flags.Zero
+92 ldarg.0
+93 ldarg.1
+94 ldloc.1
+95 and
+96 ldc.i4.0
+97 cgt.un
+99 stfld Flags.Sign
+104 ret
+end
+method Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32) static=False
+locals UInt64
+0 ldarg.s 4
+2 ldc.i4.1
+3 sub
+4 switch 27 36 54 45
+25 br.s 54
+27 ldc.i4 128
+32 conv.i8
+33 stloc.0
+34 br.s 70
+36 ldc.i4 32768
+41 conv.i8
+42 stloc.0
+43 br.s 70
+45 ldc.i4 -2147483648
+50 conv.u8
+51 stloc.0
+52 br.s 70
+54 ldstr ""
+59 ldstr ""
+64 newobj ArgumentOutOfRangeException..ctor(String,String)
+69 throw
+70 ldarg.1
+71 conv.u8
+72 ldloc.0
+73 and
+74 ldarg.2
+75 conv.u8
+76 ldloc.0
+77 and
+78 beq.s 88
+80 ldarg.0
+81 ldc.i4.0
+82 stfld Flags.Overflow
+87 ret
+88 ldarg.1
+89 conv.u8
+90 ldloc.0
+91 and
+92 ldarg.3
+93 conv.u8
+94 ldloc.0
+95 and
+96 bne.un.s 106
+98 ldarg.0
+99 ldc.i4.0
+100 stfld Flags.Overflow
+105 ret
+106 ldarg.0
+107 ldc.i4.1
+108 stfld Flags.Overflow
+113 ret
+end
+method Flags.SetCarry(UInt64,UInt32) static=False
+locals UInt64
+0 ldarg.2
+1 ldc.i4.1
+2 sub
+3 switch 26 35 56 44
+24 br.s 56
+26 ldc.i4 256
+31 conv.i8
+32 stloc.0
+33 br.s 72
+35 ldc.i4 65536
+40 conv.i8
+41 stloc.0
+42 br.s 72
+44 ldc.i8 4294967296
+53 stloc.0
+54 br.s 72
+56 ldstr ""
+61 ldstr ""
+66 newobj ArgumentOutOfRangeException..ctor(String,String)
+71 throw
+72 ldarg.0
+73 ldarg.1
+74 ldloc.0
+75 and
+76 ldc.i4.0
+77 conv.i8
+78 cgt.un
+80 stfld Flags.Carry
+85 ret
+end
+method Flags.ToValue() static=False
+locals 
+0 ldc.i4.0
+1 ldarg.0
+2 ldfld Flags.Carry
+7 ldc.i4.0
+8 cgt.un
+10 or
+11 ldarg.0
+12 ldfld Flags.Zero
+17 brtrue.s 22
+19 ldc.i4.0
+20 br.s 23
+22 ldc.i4.2
+23 or
+24 ldarg.0
+25 ldfld Flags.Sign
+30 brtrue.s 35
+32 ldc.i4.0
+33 br.s 36
+35 ldc.i4.4
+36 or
+37 ldarg.0
+38 ldfld Flags.Overflow
+43 brtrue.s 48
+45 ldc.i4.0
+46 br.s 49
+48 ldc.i4.8
+49 or
+50 ret
+end
+method Flags.FromValue(UInt32) static=False
+locals 
+0 ldarg.0
+1 ldarg.1
+2 ldc.i4.1
+3 and
+4 ldc.i4.0
+5 cgt.un
+7 stfld Flags.Carry
+12 ldarg.0
+13 ldarg.1
+14 ldc.i4.2
+15 and
+16 ldc.i4.0
+17 cgt.un
+19 stfld Flags.Zero
+24 ldarg.0
+25 ldarg.1
+26 ldc.i4.4
+27 and
+28 ldc.i4.0
+29 cgt.un
+31 stfld Flags.Sign
+36 ldarg.0
+37 ldarg.1
+38 ldc.i4.8
+39 and
+40 ldc.i4.0
+41 cgt.un
+43 stfld Flags.Overflow
+48 ret
+end
+method Register.GetValueData() static=False
+locals UInt32 RegisterType UInt32 UInt32
+0 ldarg.0
+1 ldfld Register._regType
+6 stloc.1
+7 ldloc.1
+8 switch 30 54 97
+25 br 178
+30 ldarg.0
+31 ldfld Register._ediabas
+36 ldfld EdiabasNet._byteRegisters
+41 ldarg.0
+42 ldfld Register._index
+47 ldelem.u1
+48 stloc.0
+49 br 194
+54 ldarg.0
+55 ldfld Register._index
+60 ldc.i4.1
+61 shl
+62 stloc.2
+63 ldarg.0
+64 ldfld Register._ediabas
+69 ldfld EdiabasNet._byteRegisters
+74 ldloc.2
+75 ldelem.u1
+76 ldarg.0
+77 ldfld Register._ediabas
+82 ldfld EdiabasNet._byteRegisters
+87 ldloc.2
+88 ldc.i4.1
+89 add
+90 ldelem.u1
+91 ldc.i4.8
+92 shl
+93 add
+94 stloc.0
+95 br.s 194
+97 ldarg.0
+98 ldfld Register._index
+103 ldc.i4.2
+104 shl
+105 stloc.3
+106 ldarg.0
+107 ldfld Register._ediabas
+112 ldfld EdiabasNet._byteRegisters
+117 ldloc.3
+118 ldelem.u1
+119 ldarg.0
+120 ldfld Register._ediabas
+125 ldfld EdiabasNet._byteRegisters
+130 ldloc.3
+131 ldc.i4.1
+132 add
+133 ldelem.u1
+134 ldc.i4.8
+135 shl
+136 add
+137 ldarg.0
+138 ldfld Register._ediabas
+143 ldfld EdiabasNet._byteRegisters
+148 ldloc.3
+149 ldc.i4.2
+150 add
+151 ldelem.u1
+152 ldc.i4.s 16
+154 shl
+155 add
+156 ldarg.0
+157 ldfld Register._ediabas
+162 ldfld EdiabasNet._byteRegisters
+167 ldloc.3
+168 ldc.i4.3
+169 add
+170 ldelem.u1
+171 ldc.i4.s 24
+173 shl
+174 add
+175 stloc.0
+176 br.s 194
+178 ldstr ""
+183 ldstr ""
+188 newobj ArgumentOutOfRangeException..ctor(String,String)
+193 throw
+194 ldloc.0
+195 ret
+end
+method Register.SetValueData(UInt32) static=False
+locals RegisterType UInt32 UInt32
+0 ldarg.0
+1 ldfld Register._regType
+6 stloc.0
+7 ldloc.0
+8 switch 30 51 95
+25 br 179
+30 ldarg.0
+31 ldfld Register._ediabas
+36 ldfld EdiabasNet._byteRegisters
+41 ldarg.0
+42 ldfld Register._index
+47 ldarg.1
+48 conv.u1
+49 stelem.i1
+50 ret
+51 ldarg.0
+52 ldfld Register._index
+57 ldc.i4.1
+58 shl
+59 stloc.1
+60 ldarg.0
+61 ldfld Register._ediabas
+66 ldfld EdiabasNet._byteRegisters
+71 ldloc.1
+72 ldarg.1
+73 conv.u1
+74 stelem.i1
+75 ldarg.0
+76 ldfld Register._ediabas
+81 ldfld EdiabasNet._byteRegisters
+86 ldloc.1
+87 ldc.i4.1
+88 add
+89 ldarg.1
+90 ldc.i4.8
+91 shr.un
+92 conv.u1
+93 stelem.i1
+94 ret
+95 ldarg.0
+96 ldfld Register._index
+101 ldc.i4.2
+102 shl
+103 stloc.2
+104 ldarg.0
+105 ldfld Register._ediabas
+110 ldfld EdiabasNet._byteRegisters
+115 ldloc.2
+116 ldarg.1
+117 conv.u1
+118 stelem.i1
+119 ldarg.0
+120 ldfld Register._ediabas
+125 ldfld EdiabasNet._byteRegisters
+130 ldloc.2
+131 ldc.i4.1
+132 add
+133 ldarg.1
+134 ldc.i4.8
+135 shr.un
+136 conv.u1
+137 stelem.i1
+138 ldarg.0
+139 ldfld Register._ediabas
+144 ldfld EdiabasNet._byteRegisters
+149 ldloc.2
+150 ldc.i4.2
+151 add
+152 ldarg.1
+153 ldc.i4.s 16
+155 shr.un
+156 conv.u1
+157 stelem.i1
+158 ldarg.0
+159 ldfld Register._ediabas
+164 ldfld EdiabasNet._byteRegisters
+169 ldloc.2
+170 ldc.i4.3
+171 add
+172 ldarg.1
+173 ldc.i4.s 24
+175 shr.un
+176 conv.u1
+177 stelem.i1
+178 ret
+179 ldstr ""
+184 ldstr ""
+189 newobj ArgumentOutOfRangeException..ctor(String,String)
+194 throw
+end
+method Register.GetDataLen() static=False
+locals RegisterType
+0 ldarg.0
+1 ldfld Register._regType
+6 stloc.0
+7 ldloc.0
+8 switch 35 37 39 41 43
+33 br.s 52
+35 ldc.i4.1
+36 ret
+37 ldc.i4.2
+38 ret
+39 ldc.i4.4
+40 ret
+41 ldc.i4.8
+42 ret
+43 ldarg.0
+44 call Register.GetArrayData()
+49 ldlen
+50 conv.i4
+51 ret
+52 ldc.i4.0
+53 ret
+end
+method EdiabasNet.OpAdds(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt64
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.1
+69 conv.u8
+70 ldloc.2
+71 conv.u8
+72 add
+73 stloc.3
+74 ldarg.2
+75 ldloc.3
+76 conv.u4
+77 box UInt32
+82 callvirt Operand.SetRawData(Object)
+87 ldarg.0
+88 ldfld EdiabasNet._flags
+93 ldloc.3
+94 conv.u4
+95 ldloc.0
+96 callvirt Flags.UpdateFlags(UInt32,UInt32)
+101 ldarg.0
+102 ldfld EdiabasNet._flags
+107 ldloc.1
+108 ldloc.2
+109 ldloc.3
+110 conv.u4
+111 ldloc.0
+112 callvirt Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32)
+117 ldarg.0
+118 ldfld EdiabasNet._flags
+123 ldloc.3
+124 ldloc.0
+125 callvirt Flags.SetCarry(UInt64,UInt32)
+130 ret
+end
+method EdiabasNet.OpAddc(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt64
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldarg.0
+69 ldfld EdiabasNet._flags
+74 ldfld Flags.Carry
+79 brfalse.s 85
+81 ldloc.2
+82 ldc.i4.1
+83 add
+84 stloc.2
+85 ldloc.1
+86 conv.u8
+87 ldloc.2
+88 conv.u8
+89 add
+90 stloc.3
+91 ldarg.2
+92 ldloc.3
+93 conv.u4
+94 box UInt32
+99 callvirt Operand.SetRawData(Object)
+104 ldarg.0
+105 ldfld EdiabasNet._flags
+110 ldloc.3
+111 conv.u4
+112 ldloc.0
+113 callvirt Flags.UpdateFlags(UInt32,UInt32)
+118 ldarg.0
+119 ldfld EdiabasNet._flags
+124 ldloc.1
+125 ldloc.2
+126 ldloc.3
+127 conv.u4
+128 ldloc.0
+129 callvirt Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32)
+134 ldarg.0
+135 ldfld EdiabasNet._flags
+140 ldloc.3
+141 ldloc.0
+142 callvirt Flags.SetCarry(UInt64,UInt32)
+147 ret
+end
+method EdiabasNet.OpSubb(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt64
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.1
+69 conv.u8
+70 ldloc.2
+71 conv.u8
+72 sub
+73 stloc.3
+74 ldarg.2
+75 ldloc.3
+76 conv.u4
+77 box UInt32
+82 callvirt Operand.SetRawData(Object)
+87 ldarg.0
+88 ldfld EdiabasNet._flags
+93 ldloc.3
+94 conv.u4
+95 ldloc.0
+96 callvirt Flags.UpdateFlags(UInt32,UInt32)
+101 ldarg.0
+102 ldfld EdiabasNet._flags
+107 ldloc.1
+108 ldloc.2
+109 conv.u8
+110 neg
+111 conv.u4
+112 ldloc.3
+113 conv.u4
+114 ldloc.0
+115 callvirt Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32)
+120 ldarg.0
+121 ldfld EdiabasNet._flags
+126 ldloc.3
+127 ldloc.0
+128 callvirt Flags.SetCarry(UInt64,UInt32)
+133 ret
+end
+method EdiabasNet.OpSubc(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt64
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldarg.0
+69 ldfld EdiabasNet._flags
+74 ldfld Flags.Carry
+79 brfalse.s 85
+81 ldloc.2
+82 ldc.i4.1
+83 add
+84 stloc.2
+85 ldloc.1
+86 conv.u8
+87 ldloc.2
+88 conv.u8
+89 sub
+90 stloc.3
+91 ldarg.2
+92 ldloc.3
+93 conv.u4
+94 box UInt32
+99 callvirt Operand.SetRawData(Object)
+104 ldarg.0
+105 ldfld EdiabasNet._flags
+110 ldloc.3
+111 conv.u4
+112 ldloc.0
+113 callvirt Flags.UpdateFlags(UInt32,UInt32)
+118 ldarg.0
+119 ldfld EdiabasNet._flags
+124 ldloc.1
+125 ldloc.2
+126 conv.u8
+127 neg
+128 conv.u4
+129 ldloc.3
+130 conv.u4
+131 ldloc.0
+132 callvirt Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32)
+137 ldarg.0
+138 ldfld EdiabasNet._flags
+143 ldloc.3
+144 ldloc.0
+145 callvirt Flags.SetCarry(UInt64,UInt32)
+150 ret
+end
+method EdiabasNet.OpComp(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt64
+0 ldarg.2
+1 ldarg.3
+2 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+7 stloc.0
+8 ldarg.2
+9 ldloc.0
+10 callvirt Operand.GetValueData(UInt32)
+15 stloc.1
+16 ldarg.3
+17 ldloc.0
+18 callvirt Operand.GetValueData(UInt32)
+23 stloc.2
+24 ldloc.1
+25 conv.u8
+26 ldloc.2
+27 conv.u8
+28 sub
+29 stloc.3
+30 ldarg.0
+31 ldfld EdiabasNet._flags
+36 ldloc.3
+37 conv.u4
+38 ldloc.0
+39 callvirt Flags.UpdateFlags(UInt32,UInt32)
+44 ldarg.0
+45 ldfld EdiabasNet._flags
+50 ldloc.1
+51 ldloc.2
+52 conv.u8
+53 neg
+54 conv.u4
+55 ldloc.3
+56 conv.u4
+57 ldloc.0
+58 callvirt Flags.SetOverflow(UInt32,UInt32,UInt32,UInt32)
+63 ldarg.0
+64 ldfld EdiabasNet._flags
+69 ldloc.3
+70 ldloc.0
+71 callvirt Flags.SetCarry(UInt64,UInt32)
+76 ret
+end
+method EdiabasNet.OpMult(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt32 Exception UInt32
+clause 68 66 134 15 Exception
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.0
+69 ldc.i4.1
+70 sub
+71 switch 94 102 116 110
+92 br.s 116
+94 ldloc.1
+95 conv.i1
+96 ldloc.2
+97 conv.i1
+98 mul
+99 stloc.3
+100 br.s 132
+102 ldloc.1
+103 conv.i2
+104 ldloc.2
+105 conv.i2
+106 mul
+107 stloc.3
+108 br.s 132
+110 ldloc.1
+111 ldloc.2
+112 mul
+113 stloc.3
+114 br.s 132
+116 ldstr ""
+121 ldstr ""
+126 newobj ArgumentOutOfRangeException..ctor(String,String)
+131 throw
+132 leave.s 149
+134 stloc.s 4
+136 ldstr ""
+141 ldloc.s 4
+143 newobj Exception..ctor(String,Exception)
+148 throw
+149 ldarg.2
+150 ldloc.3
+151 box UInt32
+156 callvirt Operand.SetRawData(Object)
+161 ldarg.0
+162 ldfld EdiabasNet._flags
+167 ldc.i4.0
+168 stfld Flags.Overflow
+173 ldarg.0
+174 ldfld EdiabasNet._flags
+179 ldloc.3
+180 ldloc.0
+181 callvirt Flags.UpdateFlags(UInt32,UInt32)
+186 ldarg.3
+187 ldfld Operand.OpData1
+192 callvirt Object.GetType()
+197 ldtoken EdiabasNet.Register
+202 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+207 call Type.op_Equality(Type,Type)
+212 brfalse.s 240
+214 ldloc.3
+215 conv.u8
+216 ldloc.0
+217 ldc.i4.3
+218 shl
+219 ldc.i4.s 63
+221 and
+222 shr.un
+223 conv.u4
+224 stloc.s 5
+226 ldarg.3
+227 ldloc.s 5
+229 box UInt32
+234 ldloc.0
+235 callvirt Operand.SetRawData(Object,UInt32)
+240 ret
+end
+method EdiabasNet.OpDivs(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 UInt32 UInt32 UInt32 Boolean
+clause 76 77 153 31 Exception
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldc.i4.0
+69 stloc.3
+70 ldc.i4.0
+71 stloc.s 4
+73 ldc.i4.0
+74 stloc.s 5
+76 ldloc.0
+77 ldc.i4.1
+78 sub
+79 switch 102 113 135 124
+100 br.s 135
+102 ldloc.1
+103 ldloc.2
+104 div
+105 stloc.3
+106 ldloc.1
+107 ldloc.2
+108 rem
+109 stloc.s 4
+111 br.s 151
+113 ldloc.1
+114 ldloc.2
+115 div
+116 stloc.3
+117 ldloc.1
+118 ldloc.2
+119 rem
+120 stloc.s 4
+122 br.s 151
+124 ldloc.1
+125 ldloc.2
+126 div
+127 stloc.3
+128 ldloc.1
+129 ldloc.2
+130 rem
+131 stloc.s 4
+133 br.s 151
+135 ldstr ""
+140 ldstr ""
+145 newobj ArgumentOutOfRangeException..ctor(String,String)
+150 throw
+151 leave.s 184
+153 pop
+154 call EdiabasNet.get_IsMinVersion760()
+159 brfalse.s 171
+161 ldarg.0
+162 ldc.i4.s 67
+164 callvirt EdiabasNet.RaiseError(ErrorCodes)
+169 br.s 179
+171 ldarg.0
+172 ldc.i4.s 67
+174 callvirt EdiabasNet.SetError(ErrorCodes)
+179 ldc.i4.1
+180 stloc.s 5
+182 leave.s 184
+184 ldarg.0
+185 ldfld EdiabasNet._flags
+190 ldc.i4.0
+191 stfld Flags.Overflow
+196 ldarg.0
+197 ldfld EdiabasNet._flags
+202 ldloc.3
+203 ldloc.0
+204 callvirt Flags.UpdateFlags(UInt32,UInt32)
+209 ldloc.s 5
+211 brfalse.s 221
+213 ldarg.2
+214 ldloc.0
+215 callvirt Operand.GetValueData(UInt32)
+220 stloc.3
+221 ldarg.2
+222 ldloc.3
+223 box UInt32
+228 callvirt Operand.SetRawData(Object)
+233 ldarg.3
+234 ldfld Operand.OpData1
+239 callvirt Object.GetType()
+244 ldtoken EdiabasNet.Register
+249 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+254 call Type.op_Equality(Type,Type)
+259 brfalse.s 275
+261 ldarg.3
+262 ldloc.s 4
+264 box UInt32
+269 ldloc.0
+270 callvirt Operand.SetRawData(Object,UInt32)
+275 ret
+end
+method EdiabasNet.OpAnd(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 ldarg.3
+60 ldloc.0
+61 callvirt Operand.GetValueData(UInt32)
+66 and
+67 stloc.1
+68 ldarg.2
+69 ldloc.1
+70 box UInt32
+75 callvirt Operand.SetRawData(Object)
+80 ldarg.0
+81 ldfld EdiabasNet._flags
+86 ldc.i4.0
+87 stfld Flags.Overflow
+92 ldarg.0
+93 ldfld EdiabasNet._flags
+98 ldloc.1
+99 ldloc.0
+100 callvirt Flags.UpdateFlags(UInt32,UInt32)
+105 ret
+end
+method EdiabasNet.OpOr(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 ldarg.3
+60 ldloc.0
+61 callvirt Operand.GetValueData(UInt32)
+66 or
+67 stloc.1
+68 ldarg.2
+69 ldloc.1
+70 box UInt32
+75 callvirt Operand.SetRawData(Object)
+80 ldarg.0
+81 ldfld EdiabasNet._flags
+86 ldc.i4.0
+87 stfld Flags.Overflow
+92 ldarg.0
+93 ldfld EdiabasNet._flags
+98 ldloc.1
+99 ldloc.0
+100 callvirt Flags.UpdateFlags(UInt32,UInt32)
+105 ret
+end
+method EdiabasNet.OpXor(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 ldarg.3
+60 ldloc.0
+61 callvirt Operand.GetValueData(UInt32)
+66 xor
+67 stloc.1
+68 ldarg.2
+69 ldloc.1
+70 box UInt32
+75 callvirt Operand.SetRawData(Object)
+80 ldarg.0
+81 ldfld EdiabasNet._flags
+86 ldc.i4.0
+87 stfld Flags.Overflow
+92 ldarg.0
+93 ldfld EdiabasNet._flags
+98 ldloc.1
+99 ldloc.0
+100 callvirt Flags.UpdateFlags(UInt32,UInt32)
+105 ret
+end
+method EdiabasNet.OpNot(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 callvirt Operand.GetValueData()
+50 not
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 box UInt32
+59 callvirt Operand.SetRawData(Object)
+64 ldarg.0
+65 ldfld EdiabasNet._flags
+70 ldc.i4.0
+71 stfld Flags.Overflow
+76 ldarg.0
+77 ldfld EdiabasNet._flags
+82 ldarg.2
+83 callvirt Operand.GetValueData()
+88 ldarg.2
+89 callvirt Operand.GetDataLen()
+94 callvirt Flags.UpdateFlags(UInt32,UInt32)
+99 ret
+end
+method EdiabasNet.OpTest(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32
+0 ldarg.2
+1 ldarg.3
+2 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+7 stloc.0
+8 ldarg.2
+9 ldloc.0
+10 callvirt Operand.GetValueData(UInt32)
+15 ldarg.3
+16 ldloc.0
+17 callvirt Operand.GetValueData(UInt32)
+22 and
+23 stloc.1
+24 ldarg.0
+25 ldfld EdiabasNet._flags
+30 ldc.i4.0
+31 stfld Flags.Overflow
+36 ldarg.0
+37 ldfld EdiabasNet._flags
+42 ldloc.1
+43 ldloc.0
+44 callvirt Flags.UpdateFlags(UInt32,UInt32)
+49 ret
+end
+method EdiabasNet.OpAsr(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 Int32 UInt32 Int64 UInt32 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.2
+69 ldc.i4.0
+70 blt 272
+75 ldloc.2
+76 brtrue.s 95
+78 ldarg.0
+79 ldfld EdiabasNet._flags
+84 ldc.i4.0
+85 stfld Flags.Carry
+90 br 272
+95 ldloc.2
+96 conv.i8
+97 ldloc.0
+98 ldc.i4.8
+99 mul
+100 conv.u8
+101 ble.s 133
+103 ldc.i4.1
+104 ldloc.0
+105 ldc.i4.8
+106 mul
+107 ldc.i4.1
+108 sub
+109 ldc.i4.s 31
+111 and
+112 shl
+113 stloc.3
+114 ldarg.0
+115 ldfld EdiabasNet._flags
+120 ldloc.1
+121 ldloc.3
+122 and
+123 ldc.i4.0
+124 cgt.un
+126 stfld Flags.Carry
+131 br.s 168
+133 ldloc.2
+134 conv.i8
+135 ldc.i4.1
+136 conv.i8
+137 sub
+138 stloc.s 4
+140 ldc.i4.1
+141 ldloc.s 4
+143 conv.i4
+144 ldc.i4.s 31
+146 and
+147 shl
+148 stloc.s 5
+150 ldarg.0
+151 ldfld EdiabasNet._flags
+156 ldloc.1
+157 ldloc.s 5
+159 and
+160 ldc.i4.0
+161 cgt.un
+163 stfld Flags.Carry
+168 ldloc.2
+169 conv.i8
+170 ldloc.0
+171 ldc.i4.8
+172 mul
+173 conv.u8
+174 blt.s 201
+176 ldc.i4.1
+177 ldloc.0
+178 ldc.i4.8
+179 mul
+180 ldc.i4.1
+181 sub
+182 ldc.i4.s 31
+184 and
+185 shl
+186 stloc.s 6
+188 ldloc.1
+189 ldloc.s 6
+191 and
+192 brtrue.s 197
+194 ldc.i4.0
+195 br.s 198
+197 ldc.i4.m1
+198 stloc.1
+199 br.s 272
+201 ldloc.0
+202 ldc.i4.1
+203 sub
+204 switch 227 237 256 247
+225 br.s 256
+227 ldloc.1
+228 conv.i1
+229 ldloc.2
+230 ldc.i4.s 31
+232 and
+233 shr
+234 stloc.1
+235 br.s 272
+237 ldloc.1
+238 conv.i2
+239 ldloc.2
+240 ldc.i4.s 31
+242 and
+243 shr
+244 stloc.1
+245 br.s 272
+247 ldloc.1
+248 ldloc.2
+249 ldc.i4.s 31
+251 and
+252 shr
+253 stloc.1
+254 br.s 272
+256 ldstr ""
+261 ldstr ""
+266 newobj ArgumentOutOfRangeException..ctor(String,String)
+271 throw
+272 ldarg.2
+273 ldloc.1
+274 box UInt32
+279 callvirt Operand.SetRawData(Object)
+284 ldarg.0
+285 ldfld EdiabasNet._flags
+290 ldc.i4.0
+291 stfld Flags.Overflow
+296 ldarg.0
+297 ldfld EdiabasNet._flags
+302 ldloc.1
+303 ldloc.0
+304 callvirt Flags.UpdateFlags(UInt32,UInt32)
+309 ret
+end
+method EdiabasNet.OpLsr(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 Int32 Int64 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.2
+69 ldc.i4.0
+70 blt.s 163
+72 ldloc.2
+73 brtrue.s 89
+75 ldarg.0
+76 ldfld EdiabasNet._flags
+81 ldc.i4.0
+82 stfld Flags.Carry
+87 br.s 163
+89 ldloc.2
+90 conv.i8
+91 ldloc.0
+92 ldc.i4.8
+93 mul
+94 conv.u8
+95 ble.s 111
+97 ldarg.0
+98 ldfld EdiabasNet._flags
+103 ldc.i4.0
+104 stfld Flags.Carry
+109 br.s 144
+111 ldloc.2
+112 conv.i8
+113 ldc.i4.1
+114 conv.i8
+115 sub
+116 stloc.3
+117 ldc.i4.1
+118 ldloc.3
+119 conv.i4
+120 ldc.i4.s 31
+122 and
+123 shl
+124 stloc.s 4
+126 ldarg.0
+127 ldfld EdiabasNet._flags
+132 ldloc.1
+133 ldloc.s 4
+135 and
+136 ldc.i4.0
+137 cgt.un
+139 stfld Flags.Carry
+144 ldloc.2
+145 conv.i8
+146 ldloc.0
+147 ldc.i4.8
+148 mul
+149 conv.u8
+150 blt.s 156
+152 ldc.i4.0
+153 stloc.1
+154 br.s 163
+156 ldloc.1
+157 ldloc.2
+158 ldc.i4.s 31
+160 and
+161 shr.un
+162 stloc.1
+163 ldarg.2
+164 ldloc.1
+165 box UInt32
+170 callvirt Operand.SetRawData(Object)
+175 ldarg.0
+176 ldfld EdiabasNet._flags
+181 ldc.i4.0
+182 stfld Flags.Overflow
+187 ldarg.0
+188 ldfld EdiabasNet._flags
+193 ldloc.1
+194 ldloc.0
+195 callvirt Flags.UpdateFlags(UInt32,UInt32)
+200 ret
+end
+method EdiabasNet.OpLsl(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 Int32 Int64 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.2
+69 ldc.i4.0
+70 blt.s 165
+72 ldloc.2
+73 brtrue.s 89
+75 ldarg.0
+76 ldfld EdiabasNet._flags
+81 ldc.i4.0
+82 stfld Flags.Carry
+87 br.s 165
+89 ldloc.2
+90 conv.i8
+91 ldloc.0
+92 ldc.i4.8
+93 mul
+94 conv.u8
+95 ble.s 111
+97 ldarg.0
+98 ldfld EdiabasNet._flags
+103 ldc.i4.0
+104 stfld Flags.Carry
+109 br.s 146
+111 ldloc.0
+112 ldc.i4.3
+113 shl
+114 conv.u8
+115 ldloc.2
+116 conv.i8
+117 sub
+118 stloc.3
+119 ldc.i4.1
+120 ldloc.3
+121 conv.i4
+122 ldc.i4.s 31
+124 and
+125 shl
+126 stloc.s 4
+128 ldarg.0
+129 ldfld EdiabasNet._flags
+134 ldloc.1
+135 ldloc.s 4
+137 and
+138 ldc.i4.0
+139 cgt.un
+141 stfld Flags.Carry
+146 ldloc.2
+147 conv.i8
+148 ldloc.0
+149 ldc.i4.8
+150 mul
+151 conv.u8
+152 blt.s 158
+154 ldc.i4.0
+155 stloc.1
+156 br.s 165
+158 ldloc.1
+159 ldloc.2
+160 ldc.i4.s 31
+162 and
+163 shl
+164 stloc.1
+165 ldarg.2
+166 ldloc.1
+167 box UInt32
+172 callvirt Operand.SetRawData(Object)
+177 ldarg.0
+178 ldfld EdiabasNet._flags
+183 ldc.i4.0
+184 stfld Flags.Overflow
+189 ldarg.0
+190 ldfld EdiabasNet._flags
+195 ldloc.1
+196 ldloc.0
+197 callvirt Flags.UpdateFlags(UInt32,UInt32)
+202 ret
+end
+method EdiabasNet.OpAsl(EdiabasNet,OpCode,Operand,Operand) static=True
+locals UInt32 UInt32 Int32 Int64 UInt32
+0 ldarg.2
+1 ldfld Operand.OpData1
+6 callvirt Object.GetType()
+11 ldtoken EdiabasNet.Register
+16 call Type.GetTypeFromHandle(RuntimeTypeHandle)
+21 call Type.op_Inequality(Type,Type)
+26 brfalse.s 44
+28 ldstr ""
+33 ldstr ""
+38 newobj ArgumentOutOfRangeException..ctor(String,String)
+43 throw
+44 ldarg.2
+45 ldarg.3
+46 call EdiabasNet.GetArgsValueLength(Operand,Operand)
+51 stloc.0
+52 ldarg.2
+53 ldloc.0
+54 callvirt Operand.GetValueData(UInt32)
+59 stloc.1
+60 ldarg.3
+61 ldloc.0
+62 callvirt Operand.GetValueData(UInt32)
+67 stloc.2
+68 ldloc.2
+69 ldc.i4.0
+70 blt.s 165
+72 ldloc.2
+73 brtrue.s 89
+75 ldarg.0
+76 ldfld EdiabasNet._flags
+81 ldc.i4.0
+82 stfld Flags.Carry
+87 br.s 165
+89 ldloc.2
+90 conv.i8
+91 ldloc.0
+92 ldc.i4.8
+93 mul
+94 conv.u8
+95 ble.s 111
+97 ldarg.0
+98 ldfld EdiabasNet._flags
+103 ldc.i4.0
+104 stfld Flags.Carry
+109 br.s 146
+111 ldloc.0
+112 ldc.i4.3
+113 shl
+114 conv.u8
+115 ldloc.2
+116 conv.i8
+117 sub
+118 stloc.3
+119 ldc.i4.1
+120 ldloc.3
+121 conv.i4
+122 ldc.i4.s 31
+124 and
+125 shl
+126 stloc.s 4
+128 ldarg.0
+129 ldfld EdiabasNet._flags
+134 ldloc.1
+135 ldloc.s 4
+137 and
+138 ldc.i4.0
+139 cgt.un
+141 stfld Flags.Carry
+146 ldloc.2
+147 conv.i8
+148 ldloc.0
+149 ldc.i4.8
+150 mul
+151 conv.u8
+152 blt.s 158
+154 ldc.i4.0
+155 stloc.1
+156 br.s 165
+158 ldloc.1
+159 ldloc.2
+160 ldc.i4.s 31
+162 and
+163 shl
+164 stloc.1
+165 ldarg.2
+166 ldloc.1
+167 box UInt32
+172 callvirt Operand.SetRawData(Object)
+177 ldarg.0
+178 ldfld EdiabasNet._flags
+183 ldc.i4.0
+184 stfld Flags.Overflow
+189 ldarg.0
+190 ldfld EdiabasNet._flags
+195 ldloc.1
+196 ldloc.0
+197 callvirt Flags.UpdateFlags(UInt32,UInt32)
+202 ret
+end
+method EdiabasNet.OpJump(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldarg.2
+2 callvirt Operand.GetValueData()
+7 stfld EdiabasNet._pcCounter
+12 ret
+end
+method EdiabasNet.OpJc(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Carry
+11 brfalse.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJae(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Carry
+11 brtrue.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJz(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Zero
+11 brfalse.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJnz(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Zero
+11 brtrue.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJv(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Overflow
+11 brfalse.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJnv(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Overflow
+11 brtrue.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJmi(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Sign
+11 brfalse.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJpl(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Sign
+11 brtrue.s 25
+13 ldarg.0
+14 ldarg.2
+15 callvirt Operand.GetValueData()
+20 stfld EdiabasNet._pcCounter
+25 ret
+end
+method EdiabasNet.OpJg(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Sign
+11 ldarg.0
+12 ldfld EdiabasNet._flags
+17 ldfld Flags.Overflow
+22 bne.un.s 49
+24 ldarg.0
+25 ldfld EdiabasNet._flags
+30 ldfld Flags.Zero
+35 brtrue.s 49
+37 ldarg.0
+38 ldarg.2
+39 callvirt Operand.GetValueData()
+44 stfld EdiabasNet._pcCounter
+49 ret
+end
+method EdiabasNet.OpJge(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Zero
+11 brtrue.s 37
+13 ldarg.0
+14 ldfld EdiabasNet._flags
+19 ldfld Flags.Sign
+24 ldarg.0
+25 ldfld EdiabasNet._flags
+30 ldfld Flags.Overflow
+35 bne.un.s 49
+37 ldarg.0
+38 ldarg.2
+39 callvirt Operand.GetValueData()
+44 stfld EdiabasNet._pcCounter
+49 ret
+end
+method EdiabasNet.OpJl(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Zero
+11 brtrue.s 49
+13 ldarg.0
+14 ldfld EdiabasNet._flags
+19 ldfld Flags.Sign
+24 ldarg.0
+25 ldfld EdiabasNet._flags
+30 ldfld Flags.Overflow
+35 beq.s 49
+37 ldarg.0
+38 ldarg.2
+39 callvirt Operand.GetValueData()
+44 stfld EdiabasNet._pcCounter
+49 ret
+end
+method EdiabasNet.OpJle(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Sign
+11 ldarg.0
+12 ldfld EdiabasNet._flags
+17 ldfld Flags.Overflow
+22 bne.un.s 37
+24 ldarg.0
+25 ldfld EdiabasNet._flags
+30 ldfld Flags.Zero
+35 brfalse.s 49
+37 ldarg.0
+38 ldarg.2
+39 callvirt Operand.GetValueData()
+44 stfld EdiabasNet._pcCounter
+49 ret
+end
+method EdiabasNet.OpJa(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Carry
+11 brtrue.s 38
+13 ldarg.0
+14 ldfld EdiabasNet._flags
+19 ldfld Flags.Zero
+24 brtrue.s 38
+26 ldarg.0
+27 ldarg.2
+28 callvirt Operand.GetValueData()
+33 stfld EdiabasNet._pcCounter
+38 ret
+end
+method EdiabasNet.OpJbe(EdiabasNet,OpCode,Operand,Operand) static=True
+locals 
+0 ldarg.0
+1 ldfld EdiabasNet._flags
+6 ldfld Flags.Carry
+11 brtrue.s 26
+13 ldarg.0
+14 ldfld EdiabasNet._flags
+19 ldfld Flags.Zero
+24 brfalse.s 38
+26 ldarg.0
+27 ldarg.2
+28 callvirt Operand.GetValueData()
+33 stfld EdiabasNet._pcCounter
+38 ret
+end
+method EdiabasNet.OpJt(EdiabasNet,OpCode,Operand,Operand) static=True
+locals Boolean UInt32
+0 ldc.i4.0
+1 stloc.0
+2 ldarg.3
+3 callvirt Operand.get_AddrMode()
+8 brfalse.s 67
+10 ldarg.3
+11 ldc.i4.1
+12 callvirt Operand.GetValueData(UInt32)
+17 stloc.1
+18 ldloc.1
+19 ldc.i4.0
+20 ble.un.s 50
+22 ldarg.0
+23 ldfld EdiabasNet._errorTrapBitNr
+28 ldloc.1
+29 bne.un.s 33
+31 ldc.i4.1
+32 stloc.0
+33 ldarg.0
+34 ldfld EdiabasNet._errorTrapBitNr
+39 brtrue.s 78
+41 ldloc.1
+42 ldc.i4.s 32
+44 bne.un.s 78
+46 ldc.i4.1
+47 stloc.0
+48 br.s 78
+50 ldarg.0
+51 ldfld EdiabasNet._errorTrapBitNr
+56 ldc.i4 1073741824
+61 blt.s 78
+63 ldc.i4.1
+64 stloc.0
+65 br.s 78
+67 ldarg.0
+68 ldfld EdiabasNet._errorTrapBitNr
+73 ldc.i4.0
+74 blt.s 78
+76 ldc.i4.1
+77 stloc.0
+78 ldloc.0
+79 brfalse.s 93
+81 ldarg.0
+82 ldarg.2
+83 callvirt Operand.GetValueData()
+88 stfld EdiabasNet._pcCounter
+93 ret
+end
+method EdiabasNet.OpJnt(EdiabasNet,OpCode,Operand,Operand) static=True
+locals Boolean UInt32
+0 ldc.i4.0
+1 stloc.0
+2 ldarg.3
+3 callvirt Operand.get_AddrMode()
+8 brfalse.s 67
+10 ldarg.3
+11 ldc.i4.1
+12 callvirt Operand.GetValueData(UInt32)
+17 stloc.1
+18 ldloc.1
+19 ldc.i4.0
+20 ble.un.s 50
+22 ldarg.0
+23 ldfld EdiabasNet._errorTrapBitNr
+28 ldloc.1
+29 bne.un.s 33
+31 ldc.i4.1
+32 stloc.0
+33 ldarg.0
+34 ldfld EdiabasNet._errorTrapBitNr
+39 brtrue.s 82
+41 ldloc.1
+42 ldc.i4.s 32
+44 bne.un.s 82
+46 ldc.i4.1
+47 stloc.0
+48 br.s 82
+50 ldarg.0
+51 ldfld EdiabasNet._errorTrapBitNr
+56 ldc.i4 1073741824
+61 blt.s 82
+63 ldc.i4.1
+64 stloc.0
+65 br.s 82
+67 ldarg.0
+68 ldfld EdiabasNet._errorTrapBitNr
+73 ldc.i4 1073741824
+78 blt.s 82
+80 ldc.i4.1
+81 stloc.0
+82 ldloc.0
+83 brtrue.s 97
+85 ldarg.0
+86 ldarg.2
+87 callvirt Operand.GetValueData()
+92 stfld EdiabasNet._pcCounter
+97 ret
+end

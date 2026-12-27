@@ -1,0 +1,15 @@
+[package]
+name = "ediabas"
+description = "Rust port of EdiabasLib (BEST/1 virtual machine and ECU interfaces)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.88"
+
+[dependencies]
+ediabas-kernel = { path = "../ediabas-kernel" }
+indexmap = "2"
+roxmltree = "0.20"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+if-addrs = "0.13"
+serialport = { version = "4.10.1", default-features = false }

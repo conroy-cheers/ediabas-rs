@@ -1,0 +1,13 @@
+[package]
+name = "ediabas-proofs"
+description = "Machine-checked equality of ediabas-kernel and the compiled C# (run with `cargo kani`)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ediabas-kernel = { path = "../crates/ediabas-kernel" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
