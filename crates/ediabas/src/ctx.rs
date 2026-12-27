@@ -71,7 +71,7 @@ pub struct Ctx {
     pub(crate) unloading: bool,
     /// `SgbdFileName`
     pub(crate) sgbd_name: String,
-    pub(crate) job_running: bool,
+
     pub(crate) job_std_exit: bool,
     pub(crate) close_sgbd: bool,
     pub(crate) resolve_last: String,
@@ -96,7 +96,7 @@ impl Ctx {
             simulation_path: Some(String::new()),
             unloading: false,
             sgbd_name: String::new(),
-            job_running: false,
+
             job_std_exit: false,
             close_sgbd: false,
             resolve_last: String::new(),
@@ -134,6 +134,15 @@ impl Ctx {
 
     /// `SetConfigProperty`
     pub fn set_config(&mut self, name: &str, value: Option<&str>) -> Result<()> {
+        self.change_config(name, value, false)
+    }
+
+    /// A program changes a setting.  Settings that select files are stored, but have no effect.
+    pub(crate) fn set_config_from_job(&mut self, name: &str, value: &str) -> Result<()> {
+        self.change_config(name, Some(value), true)
+    }
+
+    fn change_config(&mut self, name: &str, value: Option<&str>, in_job: bool) -> Result<()> {
         let key = upper(name);
         const LOCKED: [&str; 7] = [
             "APITRACE",
@@ -160,15 +169,12 @@ impl Ctx {
         }
         self.trace
             .configure(&key, self.config.get(&key).cloned().flatten());
-        let running = |s: &Self| {
-            if s.job_running {
-                return Err(Error::arg(
-                    "JobRunning",
-                    "SetConfigProperty: Job is running",
-                ));
-            }
-            Ok(())
-        };
+        if in_job && ["ECUPATH", "SIMULATION", "SIMULATIONPATH"].contains(&key.as_str()) {
+            return Err(Error::arg(
+                "JobRunning",
+                "SetConfigProperty: Job is running",
+            ));
+        }
         let number = || {
             value
                 .map(|v| string_to_value(v).0)
@@ -176,7 +182,6 @@ impl Ctx {
         };
         match key.as_str() {
             "ECUPATH" => {
-                running(self)?;
                 let path = match value {
                     Some(v) if !v.is_empty() => v.to_string(),
                     _ => self.ecu_path_default.clone(),
@@ -188,7 +193,6 @@ impl Ctx {
                 }
             }
             "SIMULATION" => {
-                running(self)?;
                 let on = number()? != 0;
                 if self.simulation != on {
                     self.simulation = on;
@@ -196,7 +200,6 @@ impl Ctx {
                 }
             }
             "SIMULATIONPATH" => {
-                running(self)?;
                 let same = match (&self.simulation_path, value) {
                     (Some(a), Some(b)) => eq_ignore_case(a, b),
                     (None, None) => true,

@@ -3,7 +3,7 @@
 use crate::ctx::Ctx;
 use crate::dotnet::{cp1252_decode, cp1252_encode, format_f64};
 use crate::error::{Error, ErrorCode, Result};
-use crate::prg::PrgFile;
+use crate::program::Program;
 use ediabas_kernel::{value_mask, BadLength, Flags, IntReg};
 
 impl From<BadLength> for Error {
@@ -140,14 +140,50 @@ pub(crate) struct Regs {
     pub array_size: u32,
 }
 
+/// The state of the interpreter
+pub(crate) struct Machine {
+    pub regs: Regs,
+    pub stack: Vec<u8>,
+    pub pc: u32,
+    pub token_separator: String,
+    pub token_index: u32,
+    pub float_precision: u32,
+}
+
+impl Machine {
+    pub fn new() -> Self {
+        Machine {
+            regs: Regs::new(),
+            stack: Vec::new(),
+            pc: 0,
+            token_separator: String::new(),
+            token_index: 0,
+            float_precision: 4,
+        }
+    }
+
+    /// Prepares the next job.  It sees the numbers in the registers and the settings for tokens and
+    /// floating point texts that the last one has left.
+    pub fn start(&mut self, pc: u32, array_size: u32) {
+        self.stack.clear();
+        self.regs.flags = Flags::default();
+        for s in &mut self.regs.strings {
+            s.buf.fill(0);
+            s.len = 0;
+        }
+        self.regs.set_array_size(array_size);
+        self.pc = pc;
+    }
+}
+
 impl Operand {
     /// `GetOpArg`: decodes an operand and advances `pc`
-    pub fn decode(file: &PrgFile, pc: &mut usize, mode: u8) -> Result<Operand> {
+    pub fn decode(file: &Program, pc: &mut usize, mode: u8) -> Result<Operand> {
         Self::decode_inner(file, pc, MODES[(mode & 15) as usize])
             .map_err(|e| Error::wrap("opAddrMode", e))
     }
 
-    fn decode_inner(file: &PrgFile, pc: &mut usize, mode: Mode) -> Result<Operand> {
+    fn decode_inner(file: &Program, pc: &mut usize, mode: Mode) -> Result<Operand> {
         let mut take = |n: usize| {
             let b = file.read(*pc, n)?;
             *pc += n;

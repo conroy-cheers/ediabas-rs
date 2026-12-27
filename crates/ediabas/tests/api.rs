@@ -1,9 +1,10 @@
 //! The typed layer with a small SGBD and its simulation (`tools/make_fixture.py`).
 
-use ediabas::api::{Builder, ResultError};
 use ediabas::iface::obd::LineFeatures;
 use ediabas::iface::s29::CertificateSource;
-use ediabas::{Ediabas, ErrorCode, Interface, Port, Result, ResultType};
+use ediabas::{
+    Builder, Ediabas, ErrorCode, Interface, Port, Request, Result, ResultError, ResultType,
+};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
 
@@ -11,16 +12,11 @@ fn builder() -> Builder {
     Ediabas::builder().ecu_path(DATA).simulation(DATA)
 }
 
-fn open() -> Result<Ediabas> {
-    let mut ed = builder().build()?;
-    ed.resolve_sgbd_file("fixture")?;
-    Ok(ed)
-}
-
 #[test]
 fn reads_typed_values() -> Result<()> {
-    let mut ed = open()?;
-    let r = ed.job("VALUES").run()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    let r = ecu.job("VALUES").run()?;
     assert_eq!(r.get::<u8>("byte")?, 200);
     assert_eq!(r.get::<i32>("BYTE")?, 200);
     assert_eq!(r.get::<i8>("CHAR")?, -2);
@@ -36,8 +32,9 @@ fn reads_typed_values() -> Result<()> {
 
 #[test]
 fn explains_unreadable_values() -> Result<()> {
-    let mut ed = open()?;
-    let r = ed.job("VALUES").run()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    let r = ecu.job("VALUES").run()?;
     assert_eq!(
         r.get::<i8>("NIX"),
         Err(ResultError::Missing("NIX".to_string()))
@@ -58,33 +55,36 @@ fn explains_unreadable_values() -> Result<()> {
 
 #[test]
 fn passes_arguments() -> Result<()> {
-    let mut ed = open()?;
-    let r = ed.job("ECHO").arg("ä").arg(12).run()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    let r = ecu.job("ECHO").arg("ä").arg(12).run()?;
     assert_eq!(r.get::<&[u8]>("DATA")?, b"\xe4;12");
-    let r = ed.job("ECHO").binary_arg([0, 59, 255]).run()?;
+    let r = ecu.job("ECHO").binary_arg([0, 59, 255]).run()?;
     assert_eq!(r.get::<Vec<u8>>("DATA")?, [0, 59, 255]);
-    let r = ed.job("ECHO").run()?;
+    let r = ecu.job("ECHO").run()?;
     assert_eq!(r.get::<&[u8]>("DATA")?, b"");
-    assert!(ed.job("ECHO").arg("a;b").run().is_err());
+    assert!(ecu.job("ECHO").arg("a;b").run().is_err());
     Ok(())
 }
 
 #[test]
 fn requests_apply_to_one_job() -> Result<()> {
-    let mut ed = open()?;
-    let r = ed.job("WANTED").result("b").run()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    let r = ecu.job("WANTED").result("b").run()?;
     assert!(r.get::<u8>("A").is_err());
     assert_eq!(r.get::<u8>("B")?, 2);
-    let r = ed.job("WANTED").run()?;
+    let r = ecu.job("WANTED").run()?;
     assert_eq!((r.get::<u8>("A")?, r.get::<u8>("B")?), (1, 2));
-    assert!(ed.job("WANTED").result("A;B").run().is_err());
+    assert!(ecu.job("WANTED").result("A;B").run().is_err());
     Ok(())
 }
 
 #[test]
 fn separates_result_sets() -> Result<()> {
-    let mut ed = open()?;
-    let r = ed.job("SETS").run()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    let r = ecu.job("SETS").run()?;
     let n: Vec<u8> = r.sets().map(|s| s.get("N")).collect::<Result<_, _>>()?;
     assert_eq!(n, [1, 2]);
     assert_eq!(r.get::<u8>("LAST")?, 1);
@@ -95,12 +95,13 @@ fn separates_result_sets() -> Result<()> {
 
 #[test]
 fn talks_to_the_simulation() -> Result<()> {
-    let mut ed = open()?;
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
     let request = [0x83, 0x12, 0xF1, 0x22, 0x10, 0x00];
-    let r = ed.job("SEND").binary_arg(request).run()?;
+    let r = ecu.job("SEND").binary_arg(request).run()?;
     let answer: &[u8] = r.get("ANSWER")?;
     assert_eq!(answer[..7], [0x84, 0xF1, 0x12, 0x62, 0x10, 0x00, 0x2A]);
-    let e = ed.job("SEND").binary_arg([0x01]).run().unwrap_err();
+    let e = ecu.job("SEND").binary_arg([0x01]).run().unwrap_err();
     assert_eq!(e.code(), Some(ErrorCode::ifh(9)));
     Ok(())
 }
@@ -153,9 +154,41 @@ fn translates_settings() -> Result<()> {
 
 #[test]
 fn moves_between_threads() -> Result<()> {
-    let mut ed = open()?;
-    let r = std::thread::spawn(move || Ok(ed.job("VALUES").run()?.get("BYTE")?));
+    let mut ed = builder().build()?;
+    let r = std::thread::spawn(move || Ok(ed.load("fixture")?.job("VALUES").run()?.get("BYTE")?));
     let byte: Result<u8> = r.join().expect("thread");
     assert_eq!(byte?, 200);
+    Ok(())
+}
+
+#[test]
+fn results_outlive_the_instance() -> Result<()> {
+    let mut ed = builder().build()?;
+    let results = ed.load("fixture")?.job("VALUES").run()?;
+    drop(ed);
+    assert_eq!(results.get::<&str>("TEXT")?, "äbc");
+    Ok(())
+}
+
+#[test]
+fn reads_the_text_form_of_a_request() -> Result<()> {
+    let r: Request = "ECHO#a;b#x;Y#|0A0B".parse()?;
+    let mut expected = Request::new("ECHO");
+    expected.args = ediabas::Args::Text(vec!["a".into(), "b".into()]);
+    expected.results = vec!["X".into(), "Y".into()];
+    expected.standard_args = ediabas::Args::Binary(vec![10, 11]);
+    assert_eq!(r, expected);
+    assert!("ECHO##x;X".parse::<Request>().is_err());
+    Ok(())
+}
+
+#[test]
+fn looks_into_the_program() -> Result<()> {
+    let mut ed = builder().build()?;
+    let mut ecu = ed.load("fixture")?;
+    assert_eq!((ecu.has_job("values")?, ecu.has_job("NIX")?), (true, false));
+    assert_eq!(ecu.table("NIX")?, None);
+    assert!(ecu.job("NIX").run().is_err());
+    assert_eq!(ecu.last_error(), ErrorCode::sys(8));
     Ok(())
 }

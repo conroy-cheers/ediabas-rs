@@ -1,6 +1,6 @@
 //! Reader for compiled SGBDs (`.prg`, `.grp`).
 
-use crate::dotnet::{cp1252_decode, starts_with_ignore_case, upper};
+use crate::dotnet::{cp1252_decode, eq_ignore_case, starts_with_ignore_case, upper};
 use crate::error::{Error, Result};
 use crate::format::string_to_value;
 use crate::names::{self, FileNames};
@@ -8,8 +8,12 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Contents of an open SGBD.  Everything except the header words is XORed with 0xF7.
-pub(crate) struct PrgFile {
+pub(crate) const JOB_INIT: &str = "INITIALISIERUNG";
+pub(crate) const JOB_EXIT: &str = "ENDE";
+pub(crate) const JOB_IDENT: &str = "IDENTIFIKATION";
+
+/// Contents of an SGBD file.  Everything except the header words is XORed with 0xF7.
+pub(crate) struct Program {
     data: Vec<u8>,
 }
 
@@ -17,11 +21,11 @@ fn eof(what: &str) -> Error {
     Error::msg(what)
 }
 
-impl PrgFile {
+impl Program {
     /// `MemoryStreamReader.OpenRead`; empty files cannot be mapped and fail as well
     pub fn open(path: &str, names: &FileNames) -> Option<Arc<Self>> {
         let data = std::fs::read(names::real_file_name(path, names)?).ok()?;
-        (!data.is_empty()).then(|| Arc::new(PrgFile { data }))
+        (!data.is_empty()).then(|| Arc::new(Program { data }))
     }
 
     fn plain(&self, pos: usize, len: usize, what: &str) -> Result<&[u8]> {
@@ -76,12 +80,12 @@ fn count(n: i32) -> Result<usize> {
 }
 
 /// `GetFileType` payload: 0 for group files
-pub(crate) fn file_type(f: &PrgFile) -> Result<u32> {
+pub(crate) fn file_type(f: &Program) -> Result<u32> {
     Ok(f.word(0x10, "GetFileType")? as u32)
 }
 
 /// `ReadAllUses`
-pub(crate) fn read_uses(f: &PrgFile) -> Result<Vec<String>> {
+pub(crate) fn read_uses(f: &Program) -> Result<Vec<String>> {
     let offset = f.word(0x7C, "ReadAllUses")?;
     if offset < 0 {
         return Ok(Vec::new());
@@ -103,7 +107,7 @@ pub(crate) struct VersionInfo {
 }
 
 /// `ReadVersionInfos`
-pub(crate) fn read_version(f: &PrgFile) -> Result<VersionInfo> {
+pub(crate) fn read_version(f: &Program) -> Result<VersionInfo> {
     let offset = f.word(0x94, "ReadVersionInfos")?;
     if offset < 0 {
         return Ok(VersionInfo::default());
@@ -119,18 +123,16 @@ pub(crate) fn read_version(f: &PrgFile) -> Result<VersionInfo> {
     })
 }
 
-#[derive(Clone, Debug)]
+/// Comment lines of the file and of its jobs
+#[derive(Debug, Default)]
 pub(crate) struct Descriptions {
-    pub global: Option<Arc<Vec<String>>>,
-    pub jobs: HashMap<String, Arc<Vec<String>>>,
+    pub global: Vec<String>,
+    pub jobs: HashMap<String, Vec<String>>,
 }
 
 /// `ReadDescriptions`
-pub(crate) fn read_descriptions(f: &PrgFile) -> Result<Descriptions> {
-    let mut d = Descriptions {
-        global: None,
-        jobs: HashMap::new(),
-    };
+fn read_descriptions(f: &Program) -> Result<Descriptions> {
+    let mut d = Descriptions::default();
     let offset = f.word(0x90, "ReadDescriptions")?;
     if offset < 0 {
         return Ok(d);
@@ -140,9 +142,9 @@ pub(crate) fn read_descriptions(f: &PrgFile) -> Result<Descriptions> {
     let mut job: Option<String> = None;
     let mut record: Vec<u8> = Vec::new();
     let mut store = |job: &Option<String>, list: Vec<String>| match job {
-        None => d.global = Some(Arc::new(list)),
+        None => d.global = list,
         Some(j) => {
-            d.jobs.entry(j.clone()).or_insert_with(|| Arc::new(list));
+            d.jobs.entry(j.clone()).or_insert(list);
         }
     };
     for i in 0..n {
@@ -171,11 +173,83 @@ pub(crate) struct JobInfo {
     pub offset: u32,
     pub array_size: u32,
     /// base file, if the job is inherited
-    pub uses: Option<String>,
+    pub base: Option<String>,
+}
+
+/// The jobs of a file and its base files
+#[derive(Debug, Default)]
+pub(crate) struct Jobs {
+    pub list: Vec<JobInfo>,
+    index: HashMap<String, usize>,
+}
+
+impl Jobs {
+    /// The first job of a name counts.  Standard jobs are not inherited.
+    pub fn new(list: Vec<JobInfo>) -> Self {
+        let mut index = HashMap::new();
+        for (i, j) in list.iter().enumerate() {
+            let standard = [JOB_INIT, JOB_EXIT]
+                .iter()
+                .any(|n| eq_ignore_case(&j.name, n));
+            if j.base.is_none() || !standard {
+                index.entry(upper(&j.name)).or_insert(i);
+            }
+        }
+        Jobs { list, index }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&JobInfo> {
+        Some(&self.list[*self.index.get(&upper(name))?])
+    }
+}
+
+/// The open SGBD
+pub(crate) struct Loaded {
+    pub program: Arc<Program>,
+    pub version: VersionInfo,
+    pub jobs: Jobs,
+    pub tables: TableSet,
+    /// Has INITIALISIERUNG been executed successfully?
+    pub initialized: bool,
+    /// The file has been closed.  Its data stay available for a job that goes on after a failed
+    /// INITIALISIERUNG.
+    pub closed: bool,
+    descriptions: Option<Descriptions>,
+}
+
+impl Loaded {
+    pub fn new(program: Arc<Program>, version: VersionInfo, jobs: Jobs) -> Result<Self> {
+        Ok(Loaded {
+            tables: TableSet::read(&program)?,
+            program,
+            version,
+            jobs,
+            initialized: false,
+            closed: false,
+            descriptions: None,
+        })
+    }
+
+    pub fn descriptions(&mut self) -> Result<&Descriptions> {
+        let d = match self.descriptions.take() {
+            Some(d) => d,
+            None => read_descriptions(&self.program)?,
+        };
+        Ok(self.descriptions.insert(d))
+    }
+
+    /// `GetTableLines`: header and rows of a table
+    pub fn table_lines(&mut self, name: &str) -> Result<Option<Vec<Vec<String>>>> {
+        let Some(i) = self.tables.index_of(name) else {
+            return Ok(None);
+        };
+        self.tables.index_table(i)?;
+        self.tables.lines(i).map(Some)
+    }
 }
 
 /// `GetJobList`
-pub(crate) fn read_jobs(f: &PrgFile, uses: Option<&str>) -> Result<Vec<JobInfo>> {
+pub(crate) fn read_jobs(f: &Program, base: Option<&str>) -> Result<Vec<JobInfo>> {
     let array_size = match f.word(0x18, "GetJobList")? {
         0 => 1024,
         n => n as u32,
@@ -193,7 +267,7 @@ pub(crate) fn read_jobs(f: &PrgFile, uses: Option<&str>) -> Result<Vec<JobInfo>>
                 name: fixed_string(&b[..0x40]),
                 offset: le32(&b, 0x40),
                 array_size,
-                uses: uses.map(String::from),
+                base: base.map(String::from),
             })
         })
         .collect()
@@ -217,14 +291,14 @@ pub(crate) struct Table {
 
 /// Tables of one file (`TableInfos` plus the stream they belong to).
 pub(crate) struct TableSet {
-    pub file: Arc<PrgFile>,
+    pub file: Arc<Program>,
     pub tables: Vec<Table>,
     names: IndexMap<String, usize>,
 }
 
 impl TableSet {
     /// `ReadAllTables`
-    pub fn read(file: &Arc<PrgFile>) -> Result<TableSet> {
+    pub fn read(file: &Arc<Program>) -> Result<TableSet> {
         let mut set = TableSet {
             file: file.clone(),
             tables: Vec::new(),

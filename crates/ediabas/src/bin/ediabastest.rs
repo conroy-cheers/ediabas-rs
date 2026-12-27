@@ -4,8 +4,8 @@
 
 use ediabas::dotnet::{cp1252_encode, eq_ignore_case, format_custom, format_f64, FloatCast};
 use ediabas::{
-    format, format_result, iface, names, Ediabas, Environment, ErrorCode, ResultData, ResultSet,
-    ResultType, Value,
+    format_result, iface, names, Ediabas, Environment, ErrorCode, Request, ResultData, ResultType,
+    Results, Value,
 };
 use std::cmp::Ordering;
 use std::fs::File;
@@ -214,8 +214,8 @@ fn all_types(r: &ResultData) -> String {
     )
 }
 
-fn print_results(out: &Output, o: &Options, sets: Option<&[ResultSet]>) {
-    let Some(sets) = sets else { return };
+fn print_results(out: &Output, o: &Options, results: &Results) {
+    let sets = results.as_slice();
     if let Some(ResultData {
         data: Value::Str(v),
         ..
@@ -320,59 +320,40 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
     }
     ed.set_config("EcuPath", Some(names::dir_name(&o.sgbd)))?;
 
-    let mut stored: Vec<Option<Vec<ResultSet>>> = Vec::new();
+    let mut stored: Vec<Results> = Vec::new();
     for job in &o.jobs {
         if job.is_empty() {
             return stop("Empty job string");
         }
         error_printed.store(false, Relaxed);
-        ed.set_arg_binary(&[])?;
-        ed.set_arg_binary_std(&[])?;
-        ed.set_results_requests("")?;
-        let parts: Vec<&str> = job.split('#').collect();
-        if parts[0].is_empty() {
+        let name = job.split('#').next().unwrap_or_default();
+        if name.is_empty() {
             return stop("Empty job name");
         }
-        if let Some(a) = parts.get(1) {
-            match a.strip_prefix('|') {
-                Some(h) => ed.set_arg_binary(&format::hex_to_bytes(h))?,
-                None => ed.set_arg_string(a)?,
-            }
-        }
-        if let Some(r) = parts.get(2) {
-            ed.set_results_requests(r)?;
-        }
-        if let Some(a) = parts.get(3) {
-            match a.strip_prefix('|') {
-                Some(h) => ed.set_arg_binary_std(&format::hex_to_bytes(h))?,
-                None => ed.set_arg_string_std(a)?,
-            }
-        }
-        let sgbd = parts.get(4).copied().unwrap_or(&o.sgbd);
-        out.line(&format!("JOB: {}", parts[0]));
-        if let Err(e) = ed.resolve_sgbd_file(names::file_stem(sgbd)) {
+        let request: Request = job.parse()?;
+        let sgbd = job.split('#').nth(4).unwrap_or(&o.sgbd);
+        out.line(&format!("JOB: {name}"));
+        if let Err(e) = ed.select(names::file_stem(sgbd), &request) {
             if !o.compare {
                 out.line(&format!("ResolveSgbdFile failed: {e}"));
             }
             return Ok(false);
         }
-        if let Err(e) = ed.execute_job(parts[0]) {
-            if !o.compare || ed.error_code_last() == ErrorCode::NONE {
-                out.line(&format!("Job execution failed: {e}"));
+        match ed.execute(&request) {
+            Ok(results) if o.store => stored.push(results),
+            Ok(results) => print_results(out, o, &results),
+            Err(e) => {
+                if !o.compare || ed.last_error() == ErrorCode::NONE {
+                    out.line(&format!("Job execution failed: {e}"));
+                }
+                if !(e.is_ediabas() && o.go_on) {
+                    return Ok(false);
+                }
             }
-            if e.is_ediabas() && o.go_on {
-                continue;
-            }
-            return Ok(false);
-        }
-        if o.store {
-            stored.push(ed.result_sets().map(<[ResultSet]>::to_vec));
-        } else {
-            print_results(out, o, ed.result_sets());
         }
     }
-    for sets in &stored {
-        print_results(out, o, sets.as_deref());
+    for results in &stored {
+        print_results(out, o, results);
     }
     Ok(true)
 }

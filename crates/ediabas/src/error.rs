@@ -88,6 +88,14 @@ impl Error {
             inner: Some(Box::new(inner)),
         }
     }
+    /// Tells where another exception happened; EDIABAS errors stay as they are.
+    pub(crate) fn context(self, message: &str) -> Self {
+        if self.is_ediabas() {
+            self
+        } else {
+            Error::wrap(message, self)
+        }
+    }
     pub fn null_ref() -> Self {
         Error::msg("Object reference not set to an instance of an object.")
     }

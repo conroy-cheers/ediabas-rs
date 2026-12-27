@@ -5,7 +5,8 @@ use ediabas::error::Result as EdResult;
 use ediabas::iface::obd::{Kind, LineFeatures, ObdInterface};
 use ediabas::simfile::{SimAddr, SimFile};
 use ediabas::{
-    format, format_result, iface, names, Ediabas, Environment, ResultData, ResultType, Value,
+    format, format_result, iface, names, Ediabas, Environment, Request, ResultData, ResultType,
+    Results, Value,
 };
 use std::io::{BufRead, Write};
 use std::sync::{
@@ -135,7 +136,7 @@ impl Out {
 }
 
 fn dump(ed: &Ediabas, out: &Out) {
-    let Some(sets) = ed.result_sets() else {
+    let Some(sets) = ed.last_results().map(Results::as_slice) else {
         out.say("SETS <null>");
         return;
     };
@@ -159,26 +160,6 @@ fn dump(ed: &Ediabas, out: &Out) {
             ));
         }
     }
-}
-
-fn set_args(ed: &mut Ediabas, p: &[&str]) -> EdResult<()> {
-    ed.set_results_requests("")?;
-    if let Some(a) = p.get(1) {
-        match a.strip_prefix('|') {
-            Some(h) => ed.set_arg_binary(&format::hex_to_bytes(h))?,
-            None => ed.set_arg_string(a)?,
-        }
-    }
-    if let Some(r) = p.get(2) {
-        ed.set_results_requests(r)?;
-    }
-    if let Some(a) = p.get(3) {
-        match a.strip_prefix('|') {
-            Some(h) => ed.set_arg_binary_std(&format::hex_to_bytes(h))?,
-            None => ed.set_arg_string_std(a)?,
-        }
-    }
-    Ok(())
 }
 
 fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
@@ -223,14 +204,13 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
             continue;
         }
         steps.store(0, Relaxed);
-        let p: Vec<&str> = job.split('#').collect();
         out.say(&format!("JOB {}", esc(job)));
-        set_args(&mut ed, &p)?;
-        let sgbd = p.get(4).copied().unwrap_or(&w[5]);
-        if let Err(e) = ed.resolve_sgbd_file(names::file_stem(sgbd)) {
+        let request: Request = job.parse()?;
+        let sgbd = job.split('#').nth(4).unwrap_or(&w[5]);
+        if let Err(e) = ed.select(names::file_stem(sgbd), &request) {
             out.say(&format!("RESOLVE-EX {}", esc(&e.to_string())));
         }
-        if let Err(e) = ed.execute_job(p[0]) {
+        if let Err(e) = ed.execute(&request) {
             out.say(&format!(
                 "JOB-EX {} {}",
                 net_bool(e.is_ediabas()),
@@ -239,7 +219,7 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
         }
         out.say(&format!(
             "LAST {} {} {} {}",
-            ed.error_code_last().0,
+            ed.last_error().0,
             esc(ed.sgbd_file_name()),
             esc(ed.group_name()),
             esc(ed.family_name())

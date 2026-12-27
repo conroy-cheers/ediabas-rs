@@ -10,8 +10,8 @@ use crate::format::{
 use crate::format::{ResultData, ResultType, Value};
 use crate::iface::NO_VOLTAGE;
 use crate::names::{combine, real_file_name, GRP_EXT, PRG_EXT};
-use crate::prg::{PrgFile, Seek};
-use crate::vm::{Mode, Operand, Part, Raw, Reg};
+use crate::program::{Program, Seek};
+use crate::vm::{Machine, Mode, Operand, Part, Raw, Reg};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use ediabas_kernel::{self as alu, AluError, AluOp, BadLength, Cond, Flags};
 use std::time::Duration;
@@ -121,19 +121,19 @@ impl UserFile {
     }
 }
 
-impl Ediabas {
+impl Machine {
     /// Reads the instruction at `pc` and moves `pc` behind it.
-    pub(crate) fn decode(&mut self, file: &PrgFile) -> Result<Step> {
+    pub(crate) fn decode(&mut self, program: &Program) -> Result<Step> {
         let addr = self.pc;
         let mut pc = addr as usize;
-        let b = file.read(pc, 2)?;
+        let b = program.read(pc, 2)?;
         pc += 2;
         let op = b[0];
         let Some(name) = MNEMONICS.get(op as usize) else {
             return Err(Error::arg("opCodeVal", "executeJob: Opcode out of range"));
         };
-        let mut a0 = Operand::decode(file, &mut pc, b[1] >> 4)?;
-        let a1 = Operand::decode(file, &mut pc, b[1] & 15)?;
+        let mut a0 = Operand::decode(program, &mut pc, b[1] >> 4)?;
+        let a1 = Operand::decode(program, &mut pc, b[1] & 15)?;
         self.pc = pc as u32;
         if name.starts_with('*') && a0.mode == Mode::Imm32 {
             if let crate::vm::Head::Imm(v) = &mut a0.d1 {
@@ -142,7 +142,9 @@ impl Ediabas {
         }
         Ok(Step { addr, op, a0, a1 })
     }
+}
 
+impl Ediabas {
     /// Executes a decoded instruction.
     pub(crate) fn step(&mut self, s: Step) -> Result<()> {
         let name = MNEMONICS[s.op as usize].trim_start_matches('*');
@@ -150,8 +152,8 @@ impl Ediabas {
             return Err(Error::arg(name, "executeJob: Function not implemented"));
         }
         self.trace_step('>', s.addr, name, &s)?;
-        self.execute(s.op, &s.a0, &s.a1)?;
-        self.trace_step('<', self.pc, name, &s)
+        self.opcode(s.op, &s.a0, &s.a1)?;
+        self.trace_step('<', self.vm.pc, name, &s)
     }
 
     /// `GetOpText` for the trace; reading the operands may raise an error like in the original.
@@ -159,8 +161,8 @@ impl Ediabas {
         if !self.ctx.log_cached(LogLevel::Info) {
             return Ok(());
         }
-        let t0 = self.r.op_text(&mut self.ctx, &s.a0)?;
-        let t1 = self.r.op_text(&mut self.ctx, &s.a1)?;
+        let t0 = self.vm.regs.op_text(&mut self.ctx, &s.a0)?;
+        let t1 = self.vm.regs.op_text(&mut self.ctx, &s.a1)?;
         let sep = |sep: &str, t: String| if t.is_empty() { t } else { format!("{sep}{t}") };
         let (t0, t1) = (sep(" ", t0), sep(", ", t1));
         self.ctx.log(LogLevel::Info, || {
@@ -172,44 +174,44 @@ impl Ediabas {
     // ---- operand shortcuts -----------------------------------------------------------------------
 
     fn val(&mut self, op: &Operand, len: u32) -> Result<u32> {
-        self.r.value(&mut self.ctx, op, Some(len))
+        self.vm.regs.value(&mut self.ctx, op, Some(len))
     }
     /// `GetValueData()` without a length
     fn val0(&mut self, op: &Operand) -> Result<u32> {
-        self.r.value(&mut self.ctx, op, None)
+        self.vm.regs.value(&mut self.ctx, op, None)
     }
     fn len(&mut self, op: &Operand) -> Result<u32> {
-        self.r.data_len(&mut self.ctx, op, false)
+        self.vm.regs.data_len(&mut self.ctx, op, false)
     }
     fn text(&mut self, op: &Operand) -> Result<String> {
-        self.r.text(&mut self.ctx, op)
+        self.vm.regs.text(&mut self.ctx, op)
     }
     fn bytes(&mut self, op: &Operand) -> Result<Vec<u8>> {
-        self.r.bytes(&mut self.ctx, op)
+        self.vm.regs.bytes(&mut self.ctx, op)
     }
     fn float(&mut self, op: &Operand) -> Result<f64> {
-        self.r.float(&mut self.ctx, op)
+        self.vm.regs.float(&mut self.ctx, op)
     }
     fn put(&mut self, op: &Operand, v: u32) -> Result<()> {
-        self.r.set_value(&mut self.ctx, op, v)
+        self.vm.regs.set_value(&mut self.ctx, op, v)
     }
     fn put_float(&mut self, op: &Operand, v: f64) -> Result<()> {
-        self.r.set_raw(&mut self.ctx, op, Raw::Float(v), 1)
+        self.vm.regs.set_raw(&mut self.ctx, op, Raw::Float(v), 1)
     }
     fn put_raw(&mut self, op: &Operand, v: Vec<u8>) -> Result<()> {
-        self.r.set_raw(&mut self.ctx, op, Raw::Bytes(v), 1)
+        self.vm.regs.set_raw(&mut self.ctx, op, Raw::Bytes(v), 1)
     }
     fn put_bytes(&mut self, op: &Operand, v: Vec<u8>) -> Result<()> {
-        self.r.set_bytes(&mut self.ctx, op, v)
+        self.vm.regs.set_bytes(&mut self.ctx, op, v)
     }
     fn put_text(&mut self, op: &Operand, v: &str) -> Result<()> {
-        self.r.set_text(&mut self.ctx, op, v)
+        self.vm.regs.set_text(&mut self.ctx, op, v)
     }
     fn error(&mut self, e: ErrorCode) -> Result<()> {
         self.ctx.set_error(e)
     }
     fn flags(&mut self) -> &mut Flags {
-        &mut self.r.flags
+        &mut self.vm.regs.flags
     }
 
     /// Clears V and derives Z and S from the value now stored in `a0`.
@@ -226,7 +228,7 @@ impl Ediabas {
 
     /// Common length of both operands (`GetArgsValueLength`) and their values.
     fn pair(&mut self, a0: &Operand, a1: &Operand) -> Result<(u32, u32, u32)> {
-        let n = self.r.data_len(&mut self.ctx, a0, true)?;
+        let n = self.vm.regs.data_len(&mut self.ctx, a0, true)?;
         Ok((n, self.val(a0, n)?, self.val(a1, n)?))
     }
 
@@ -262,7 +264,9 @@ impl Ediabas {
     fn argument(&mut self, a1: &Operand) -> Result<Option<String>> {
         let pos = self.val0(a1)?.wrapping_sub(1);
         let arg = self
-            .arg_strings()
+            .inputs
+            .active()
+            .strings
             .get(pos as usize)
             .filter(|a| !a.is_empty())
             .cloned();
@@ -273,7 +277,7 @@ impl Ediabas {
     }
 
     fn clear_flags_for_argument(&mut self) {
-        self.r.flags = Flags {
+        self.vm.regs.flags = Flags {
             zero: true,
             ..Default::default()
         };
@@ -290,21 +294,23 @@ impl Ediabas {
         // the name is evaluated first
         let name = self.text(a0)?;
         let v = f(self.val(a1, n)?);
-        self.results
+        self.job
+            .results
             .insert(upper(&name), ResultData::new(t, name, Value::Int(v)));
         Ok(())
     }
 
     fn pop(&mut self, n: u32) -> Result<u32> {
-        if self.stack.len() < n as usize {
+        if self.vm.stack.len() < n as usize {
             self.error(BIP(5))?;
             return Ok(0);
         }
-        Ok((0..n).fold(0, |v, _| v << 8 | self.stack.pop().unwrap_or(0) as u32))
+        Ok((0..n).fold(0, |v, _| v << 8 | self.vm.stack.pop().unwrap_or(0) as u32))
     }
 
     fn push(&mut self, v: u32, n: u32) {
-        self.stack
+        self.vm
+            .stack
             .extend((0..n).map(|i| v.checked_shr(8 * i).unwrap_or(0) as u8));
     }
 
@@ -313,7 +319,7 @@ impl Ediabas {
         let r = a0.reg(name)?;
         match (a0.mode, a0.d2) {
             (Mode::IdxImm, Part::Imm(v)) => Ok((r, v)),
-            (Mode::IdxReg, Part::Reg(i)) => Ok((r, self.r.int(i)?)),
+            (Mode::IdxReg, Part::Reg(i)) => Ok((r, self.vm.regs.int(i)?)),
             _ => Err(Error::arg(
                 "arg0.AddrMode",
                 format_args!("{name}: Invalid mode"),
@@ -323,11 +329,11 @@ impl Ediabas {
 
     fn user_file(&mut self, handle: u32) -> Result<Option<&mut UserFile>> {
         let i = handle as usize;
-        if self.files.get(i).is_none_or(|f| f.is_none()) {
+        if self.job.files.get(i).is_none_or(|f| f.is_none()) {
             self.error(BIP(6))?;
             return Ok(None);
         }
-        Ok(self.files[i].as_mut())
+        Ok(self.job.files[i].as_mut())
     }
 
     /// Is a connected interface available?  Otherwise IFH-0056 is raised.
@@ -348,14 +354,14 @@ impl Ediabas {
 
     fn select_table(&mut self, name: &str) -> Result<bool> {
         let Some(t) = self.table_set() else {
-            self.table_index = 0;
+            self.job.table_index = 0;
             return Ok(false);
         };
         let found = t.index_of(name);
         if let Some(i) = found {
             t.index_table(i)?;
         }
-        self.table_index = found.unwrap_or(t.tables.len().wrapping_sub(1)) as i32;
+        self.job.table_index = found.unwrap_or(t.tables.len().wrapping_sub(1)) as i32;
         Ok(found.is_some())
     }
 
@@ -364,17 +370,17 @@ impl Ediabas {
         if !found {
             self.error(BIP(10))?;
         }
-        self.table_index = index;
-        self.table_row = if index == last.0 { last.1 } else { -1 };
+        self.job.table_index = index;
+        self.job.table_row = if index == last.0 { last.1 } else { -1 };
         Ok(())
     }
 
     fn tabset(&mut self, a0: &Operand) -> Result<()> {
-        let last = (self.table_index, self.table_row);
+        let last = (self.job.table_index, self.job.table_row);
         self.close_table_file();
-        let base = self.base_file();
-        if let Some(b) = base.clone() {
-            self.set_table_file(&b)?;
+        let base = self.base.clone();
+        if let Some(b) = &base {
+            self.set_table_file(b)?;
         }
         let name = self.text(a0)?;
         let mut found = self.select_table_index(&name)?;
@@ -388,14 +394,14 @@ impl Ediabas {
 
     /// `GetTableIndex`: `Err` holds the index used when the table does not exist
     fn select_table_index(&mut self, name: &str) -> Result<Result<i32, i32>> {
-        let old = self.table_index;
+        let old = self.job.table_index;
         let found = self.select_table(name)?;
-        let i = std::mem::replace(&mut self.table_index, old);
+        let i = std::mem::replace(&mut self.job.table_index, old);
         Ok(if found { Ok(i) } else { Err(i) })
     }
 
     fn tabsetex(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
-        let last = (self.table_index, self.table_row);
+        let last = (self.job.table_index, self.job.table_row);
         let file = self.text(a1)?;
         if !file.is_empty() {
             let paths =
@@ -404,7 +410,7 @@ impl Ediabas {
             let path = exact.or_else(|| {
                 paths
                     .iter()
-                    .find(|p| PrgFile::open(p, &self.file_names).is_some())
+                    .find(|p| Program::open(p, &self.file_names).is_some())
             });
             let missing = |e: &mut Self| {
                 e.ctx.log(LogLevel::Error, || {
@@ -416,7 +422,7 @@ impl Ediabas {
                 return missing(self);
             };
             self.close_table_file();
-            let Some(f) = PrgFile::open(path, &self.file_names) else {
+            let Some(f) = Program::open(path, &self.file_names) else {
                 return missing(self);
             };
             if self.set_table_file(&f).is_err() {
@@ -429,7 +435,7 @@ impl Ediabas {
     }
 
     fn tabseek(&mut self, a0: &Operand, a1: &Operand, by_value: bool) -> Result<()> {
-        let index = self.table_index;
+        let index = self.job.table_index;
         if index < 0 {
             return self.error(BIP(10));
         }
@@ -451,16 +457,16 @@ impl Ediabas {
         if row < 0 {
             return self.error(BIP(10));
         }
-        self.table_row = row;
+        self.job.table_row = row;
         self.flags().zero = !found;
         Ok(())
     }
 
     fn tabget(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
-        if self.table_index < 0 {
+        if self.job.table_index < 0 {
             return self.error(BIP(10));
         }
-        let (index, row) = (self.table_index, self.table_row);
+        let (index, row) = (self.job.table_index, self.job.table_row);
         let name = self.text(a1)?;
         self.ctx.log(LogLevel::Info, || {
             format!("GetTableEntry: TabIdx={index}, RowIdx={row}, Col='{name}'")
@@ -500,11 +506,11 @@ impl Ediabas {
     }
 
     fn tabline(&mut self, a0: &Operand) -> Result<()> {
-        if self.table_index < 0 {
+        if self.job.table_index < 0 {
             return self.error(BIP(10));
         }
         let line = self.val0(a0)?;
-        let index = self.table_index;
+        let index = self.job.table_index;
         let (row, found) = match self.table_set().and_then(|t| t.get(index)) {
             None => (-1, false),
             Some(t) if line >= t.rows => (t.rows.wrapping_sub(1) as i32, false),
@@ -513,7 +519,7 @@ impl Ediabas {
         if row < 0 {
             self.error(BIP(10))?;
         }
-        self.table_row = row;
+        self.job.table_row = row;
         self.flags().zero = !found;
         Ok(())
     }
@@ -544,11 +550,11 @@ impl Ediabas {
     /// `rtoa`: the text is cut after `floatPrecision` digits, an exponent gets lost
     fn flt2a(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
         let v = self.float(a1)?;
-        let text = format_f64(round_significant(v, self.float_precision)?);
+        let text = format_f64(round_significant(v, self.vm.float_precision)?);
         let mut digits = 0;
         let end = text.char_indices().find(|(_, c)| {
             digits += c.is_ascii_digit() as u32;
-            c.is_ascii_digit() && digits >= self.float_precision
+            c.is_ascii_digit() && digits >= self.vm.float_precision
         });
         let cut = end.map_or(text.as_str(), |(i, _)| &text[..=i]);
         self.put_text(a0, cut)
@@ -557,9 +563,9 @@ impl Ediabas {
     /// `flt2y4`, `flt2y8`
     fn flt2y(&mut self, a0: &Operand, a1: &Operand, n: u32, name: &str) -> Result<()> {
         let r = a0.reg(name)?;
-        let mut dest = self.r.array(r)?;
+        let mut dest = self.vm.regs.array(r)?;
         let start = a0.d2.cast()?;
-        if start.wrapping_add(n) > self.r.max() {
+        if start.wrapping_add(n) > self.vm.regs.max() {
             return self.error(BIP(1));
         }
         let end = (start + n) as usize;
@@ -573,7 +579,7 @@ impl Ediabas {
             v.to_le_bytes().to_vec()
         };
         dest[start as usize..end].copy_from_slice(&b);
-        self.r.set_array(&mut self.ctx, r, &dest)
+        self.vm.regs.set_array(&mut self.ctx, r, &dest)
     }
 
     fn fopen(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
@@ -586,9 +592,9 @@ impl Ediabas {
             // empty files cannot be mapped
             match data.filter(|d| !d.is_empty()) {
                 None => self.error(BIP(6))?,
-                Some(data) => match self.files.iter().position(Option::is_none) {
+                Some(data) => match self.job.files.iter().position(Option::is_none) {
                     Some(i) => {
-                        self.files[i] = Some(UserFile { data, pos: 0 });
+                        self.job.files[i] = Some(UserFile { data, pos: 0 });
                         handle = i as u32;
                     }
                     None => {
@@ -641,7 +647,7 @@ impl Ediabas {
     }
 
     /// Calls the opcode; most of them require a register as first operand.
-    fn execute(&mut self, op: u8, a0: &Operand, a1: &Operand) -> Result<()> {
+    fn opcode(&mut self, op: u8, a0: &Operand, a1: &Operand) -> Result<()> {
         const NO_REGISTER_CHECK: [(u8, u8); 31] = [
             (0x02, 0x02),
             (0x0B, 0x17),
@@ -683,15 +689,15 @@ impl Ediabas {
             0x00 => self.op_move(a0, a1),
             0x01 => {
                 match a0.reg("OpClear")? {
-                    Reg::Int(i) => i.write(&mut self.r.bytes, 0),
-                    Reg::F(i) => self.r.floats[i as usize] = 0.0,
+                    Reg::Int(i) => i.write(&mut self.vm.regs.bytes, 0),
+                    Reg::F(i) => self.vm.regs.floats[i as usize] = 0.0,
                     Reg::S(i) => {
-                        let s = &mut self.r.strings[i as usize];
+                        let s = &mut self.vm.regs.strings[i as usize];
                         s.buf.fill(0);
                         s.len = 0;
                     }
                 }
-                self.r.flags = Flags {
+                self.vm.regs.flags = Flags {
                     zero: true,
                     ..Default::default()
                 };
@@ -721,17 +727,18 @@ impl Ediabas {
                 }
                 let pos = self.val0(a1)?;
                 let mut v = 0;
-                if self.stack.len() < n as usize {
+                if self.vm.stack.len() < n as usize {
                     self.error(BIP(5))?;
                 } else {
                     let index = pos.wrapping_sub(n) as usize;
                     for i in index..index + n as usize {
                         let at = self
+                            .vm
                             .stack
                             .len()
                             .checked_sub(i + 1)
                             .ok_or_else(crate::iface::index_error)?;
-                        v = v << 8 | self.stack[at] as u32;
+                        v = v << 8 | self.vm.stack[at] as u32;
                     }
                 }
                 self.put(a0, v)?;
@@ -739,11 +746,11 @@ impl Ediabas {
             }
             0x4E => {
                 let v = self.pop(4)?;
-                self.r.flags = Flags::from_value(v);
+                self.vm.regs.flags = Flags::from_value(v);
                 Ok(())
             }
             0x4F => {
-                let v = self.r.flags.to_value();
+                let v = self.vm.regs.flags.to_value();
                 self.push(v, 4);
                 Ok(())
             }
@@ -773,7 +780,7 @@ impl Ediabas {
                 } else {
                     self.pair(a0, a1)?
                 };
-                let out = match alu::alu(alu_op, self.r.flags, v0, v1, n) {
+                let out = match alu::alu(alu_op, self.vm.regs.flags, v0, v1, n) {
                     Ok(out) => out,
                     Err(AluError::Division) => return self.ctx.raise_error(BIP(7)),
                     Err(AluError::BadLength) => {
@@ -797,15 +804,15 @@ impl Ediabas {
                     }
                 };
                 if alu_op == AluOp::Divs {
-                    self.r.flags = out.flags;
+                    self.vm.regs.flags = out.flags;
                 }
                 if let Some(v) = out.first {
                     self.put(a0, v)?;
                 }
-                self.r.flags = out.flags;
+                self.vm.regs.flags = out.flags;
                 if let Some(v) = out.second {
                     if a1.is_reg()? {
-                        self.r.set_raw(&mut self.ctx, a1, Raw::Val(v), n)?;
+                        self.vm.regs.set_raw(&mut self.ctx, a1, Raw::Val(v), n)?;
                     }
                 }
                 Ok(())
@@ -832,7 +839,7 @@ impl Ediabas {
                     0x5E => Cond::A,
                     _ => Cond::Be,
                 };
-                self.jump(a0, alu::branch(cond, self.r.flags))
+                self.jump(a0, alu::branch(cond, self.vm.regs.flags))
             }
             0x47 | 0x48 => {
                 let test = if a1.mode == Mode::None {
@@ -847,9 +854,9 @@ impl Ediabas {
                 )
             }
             0x41 => {
-                if !self.requests.is_empty() {
+                if !self.inputs.results.is_empty() {
                     let name = upper(&self.text(a1)?);
-                    let wanted = self.requests.contains(&name);
+                    let wanted = self.inputs.results.contains(&name);
                     return self.jump(a0, !wanted);
                 }
                 Ok(())
@@ -857,9 +864,9 @@ impl Ediabas {
             0x1C => Ok(()),
             0x1D => {
                 if a0.mode != Mode::None {
-                    self.job_status = self.text(a0)?;
+                    self.job.status = self.text(a0)?;
                 }
-                self.job_end = true;
+                self.job.end = true;
                 Ok(())
             }
             // ---- strings -------------------------------------------------------------------------------
@@ -870,7 +877,7 @@ impl Ediabas {
             0x21 => {
                 let mut b = self.bytes(a0)?;
                 b.extend(self.bytes(a1)?);
-                if b.len() as u64 > self.r.max() as u64 {
+                if b.len() as u64 > self.vm.regs.max() as u64 {
                     return self.error(BIP(1));
                 }
                 self.put_raw(a0, b)
@@ -888,46 +895,46 @@ impl Ediabas {
             }
             0x24 => {
                 let (r, start) = self.edit_index(a0, "OpSpaste")?;
-                let mut dest = self.r.array(r)?;
+                let mut dest = self.vm.regs.array(r)?;
                 let src = self.bytes(a1)?;
-                if start >= self.r.max() {
+                if start >= self.vm.regs.max() {
                     return self.error(BIP(1));
                 }
                 let at = start as usize;
                 if at < dest.len() {
                     dest.splice(at..at, src);
-                    if dest.len() as u64 > self.r.max() as u64 {
+                    if dest.len() as u64 > self.vm.regs.max() as u64 {
                         return self.error(BIP(1));
                     }
-                    return self.r.set_array(&mut self.ctx, r, &dest);
+                    return self.vm.regs.set_array(&mut self.ctx, r, &dest);
                 }
                 Ok(())
             }
             0x25 => {
                 let (r, start) = self.edit_index(a0, "OpSerase")?;
-                let b = self.r.array(r)?;
+                let b = self.vm.regs.array(r)?;
                 let end = start.wrapping_add(self.val0(a1)?);
                 let kept: Vec<u8> = (0u32..)
                     .zip(b)
                     .filter(|(i, _)| *i < start || *i >= end)
                     .map(|p| p.1)
                     .collect();
-                self.r.set_array(&mut self.ctx, r, &kept)
+                self.vm.regs.set_array(&mut self.ctx, r, &kept)
             }
             0x51 => {
                 let r = a0.reg("OpSwap")?;
-                self.r.buffer(r)?;
+                self.vm.regs.buffer(r)?;
                 let (start, n) = (a0.d2.cast()?, a0.d3.cast()?);
-                if start.wrapping_add(n) > self.r.max() {
+                if start.wrapping_add(n) > self.vm.regs.max() {
                     return self.error(BIP(1));
                 }
-                let buf = self.r.buffer(r)?;
+                let buf = self.vm.regs.buffer(r)?;
                 buf[start as usize..(start + n) as usize].reverse();
                 Ok(())
             }
             0x52 => {
-                self.token_separator = self.text(a0)?;
-                self.token_index = self.val0(a1)?;
+                self.vm.token_separator = self.text(a0)?;
+                self.vm.token_index = self.val0(a1)?;
                 Ok(())
             }
             0x53 => {
@@ -937,10 +944,10 @@ impl Ediabas {
             }
             0x54 => {
                 let mut token = None;
-                if !self.token_separator.is_empty() {
+                if !self.vm.token_separator.is_empty() {
                     let s = self.text(a1)?;
-                    let sep: Vec<char> = self.token_separator.chars().collect();
-                    let index = (self.token_index as usize).checked_sub(1);
+                    let sep: Vec<char> = self.vm.token_separator.chars().collect();
+                    let index = (self.vm.token_index as usize).checked_sub(1);
                     token = index.and_then(|i| s.split(&sep[..]).nth(i).map(String::from));
                 }
                 if let Some(t) = &token {
@@ -952,7 +959,7 @@ impl Ediabas {
                 let n = self.len(a0)?;
                 let s1 = self.text(a0)?;
                 let mut s2 = self.text(a1)?;
-                let max = self.r.max();
+                let max = self.vm.regs.max();
                 if n as u64 + len16(&s2) as u64 > max as u64 {
                     let keep = max.wrapping_sub(n) as i32;
                     if keep < 0 {
@@ -989,7 +996,7 @@ impl Ediabas {
                 self.put_text(a0, &s)
             }
             0xB5 => {
-                let n = self.r.array_size;
+                let n = self.vm.regs.array_size;
                 self.put(a0, n)
             }
             // ---- numbers -------------------------------------------------------------------------------
@@ -1058,7 +1065,7 @@ impl Ediabas {
             }
             0x87 => self.flt2a(a0, a1),
             0x88 => {
-                self.float_precision = self.val0(a0)?;
+                self.vm.float_precision = self.val0(a0)?;
                 Ok(())
             }
             0x96 => {
@@ -1112,13 +1119,14 @@ impl Ediabas {
                     0x39 => (ResultType::S, Value::Str(self.text(a1)?)),
                     _ => (ResultType::Y, Value::Bin(self.bytes(a1)?)),
                 };
-                self.results
+                self.job
+                    .results
                     .insert(upper(&name), ResultData::new(t, name, v));
                 Ok(())
             }
             0x40 => {
-                if !self.results.is_empty() {
-                    self.sets_temp.push(std::mem::take(&mut self.results));
+                if !self.job.results.is_empty() {
+                    self.job.sets.push(std::mem::take(&mut self.job.results));
                 }
                 Ok(())
             }
@@ -1126,9 +1134,11 @@ impl Ediabas {
                 let name = self.text(a0)?;
                 let v = self.val(a1, 2)?;
                 if name == "!INITIALISIERUNG" {
-                    self.request_init |= v != 0;
+                    if let (true, Some(l)) = (v != 0, &mut self.loaded) {
+                        l.initialized = false;
+                    }
                 } else {
-                    self.sys_results.insert(
+                    self.job.sys_results.insert(
                         upper(&name),
                         ResultData::new(ResultType::I, name, Value::Int(v as i64)),
                     );
@@ -1153,12 +1163,12 @@ impl Ediabas {
                 self.put_text(a0, &s)
             }
             0x7F => {
-                let b = self.arg_binary().to_vec();
+                let b = self.inputs.active().bin.clone();
                 self.flags().zero = b.is_empty();
                 self.put_bytes(a0, b)
             }
             0x80 => {
-                let n = self.arg_strings().len() as u32;
+                let n = self.inputs.active().strings.len() as u32;
                 self.put(a0, n)?;
                 self.flags_from_operand(a0)
             }
@@ -1206,7 +1216,7 @@ impl Ediabas {
             // ---- files ---------------------------------------------------------------------------------
             0x59 => {
                 let h = self.val(a0, 1)? as usize;
-                match self.files.get_mut(h) {
+                match self.job.files.get_mut(h) {
                     Some(f) => *f = None,
                     None => self.error(BIP(6))?,
                 }
@@ -1275,7 +1285,7 @@ impl Ediabas {
             0x9A => self.tabseek(a0, a1, true),
             0xAA => self.tabsetex(a0, a1),
             0xB6 | 0xB7 => {
-                let index = self.table_index;
+                let index = self.job.table_index;
                 if index < 0 {
                     return self.put(a0, 0);
                 }
@@ -1304,7 +1314,7 @@ impl Ediabas {
             0x8B => {
                 let v = self.val0(a1)?.to_string();
                 let name = self.text(a0)?;
-                self.ctx.set_config(&name, Some(&v))
+                self.ctx.set_config_from_job(&name, &v)
             }
             0x93 => {
                 let key = upper(&self.text(a0)?);
@@ -1353,11 +1363,14 @@ impl Ediabas {
             }
             0x97..=0x99 => {
                 match op {
-                    0x97 => self.progress.text = self.text(a0)?,
-                    0x98 => (self.progress.range, self.progress.pos) = (self.val0(a0)? as i64, -1),
+                    0x97 => self.job.progress.text = self.text(a0)?,
+                    0x98 => {
+                        (self.job.progress.range, self.job.progress.pos) =
+                            (self.val0(a0)? as i64, -1)
+                    }
                     _ => {
-                        let v = self.val0(a0)? as i64 + self.progress.pos.max(0);
-                        self.progress.pos = v.min(self.progress.range);
+                        let v = self.val0(a0)? as i64 + self.job.progress.pos.max(0);
+                        self.job.progress.pos = v.min(self.job.progress.range);
                     }
                 }
                 self.inform_progress();
@@ -1405,20 +1418,20 @@ impl Ediabas {
     }
 
     fn set_flag(&mut self, f: impl FnOnce(&mut Flags)) -> Result<()> {
-        f(&mut self.r.flags);
+        f(&mut self.vm.regs.flags);
         Ok(())
     }
 
     fn jump(&mut self, a0: &Operand, taken: bool) -> Result<()> {
         if taken {
-            self.pc = self.val0(a0)?;
+            self.vm.pc = self.val0(a0)?;
         }
         Ok(())
     }
 
     fn op_move(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
         if !a0.is_array() || !a1.is_array() {
-            let n = self.r.data_len(&mut self.ctx, a0, true)?;
+            let n = self.vm.regs.data_len(&mut self.ctx, a0, true)?;
             let v = self.val(a1, n)?;
             self.put(a0, v)?;
             self.flags().carry = false;
@@ -1426,7 +1439,7 @@ impl Ediabas {
                 .flags()
                 .after_logic(v, if a0.is_array() { 1 } else { n })?);
         }
-        match self.r.raw(&mut self.ctx, a1)? {
+        match self.vm.regs.raw(&mut self.ctx, a1)? {
             Raw::Bytes(src) if a0.mode == Mode::RegS => {
                 let mut dest = self.bytes(a0)?;
                 if dest.len() < src.len() {
@@ -1436,11 +1449,11 @@ impl Ediabas {
                 self.put_raw(a0, dest)?;
             }
             _ => {
-                let again = self.r.raw(&mut self.ctx, a1)?;
-                self.r.set_raw(&mut self.ctx, a0, again, 1)?;
+                let again = self.vm.regs.raw(&mut self.ctx, a1)?;
+                self.vm.regs.set_raw(&mut self.ctx, a0, again, 1)?;
             }
         }
-        self.r.flags = Flags::default();
+        self.vm.regs.flags = Flags::default();
         Ok(())
     }
 
