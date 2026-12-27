@@ -497,7 +497,7 @@ def chunk(cases, oracle, rust, trace):
         diff = []
         for i, (w, x, d) in enumerate(cases):
             p, q = (trace_lines((x % who).split("TracePath=")[1]) for who in ("cs", "rs"))
-            q = [l.replace(b"/rs", b"/cs") for l in q]
+            p, q = (compare.kinds(l.decode("latin-1") for l in x) for x in (p, [l.replace(b"/rs", b"/cs") for l in q]))
             n = next((k for k, (l, m) in enumerate(zip(p, q)) if l != m), min(len(p), len(q)))
             chunk.lines += len(p)
             if n < max(len(p), len(q)):

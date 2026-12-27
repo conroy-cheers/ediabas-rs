@@ -333,7 +333,7 @@ def trace(path):
         text = open(path, encoding="utf-8-sig", errors="replace").read()
     except OSError:
         return [], []
-    lines = [re.sub(r"(?i)((?:exception|failed, exception):).*", r"\1", l) for l in STAMP.sub("", text).splitlines() if not SKIP.match(l.lstrip("\ufeff"))]
+    lines = [re.sub(r"(?i)((?:exception|failed, exception):).*", r"\1", l) for l in compare.kinds(STAMP.sub("", text).splitlines()) if not SKIP.match(l.lstrip("\ufeff"))]
     return [l for l in lines if not ASYNC.match(l.strip(" ("))], sorted(l for l in lines if ASYNC.match(l.strip(" (")))
 
 

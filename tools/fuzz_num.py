@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Differential test of number/text helpers. usage: fuzz_num.py <seed> <count> <oracle dll> <rust host>"""
 import random,struct,subprocess,sys
+import compare
 seed,n,dll,host=int(sys.argv[1]),int(sys.argv[2]),sys.argv[3],sys.argv[4]
 R=random.Random(seed)
 h=lambda d:struct.pack('>d',d).hex().upper()
@@ -55,6 +56,7 @@ for _ in range(n):
 i='\n'.join(L)+'\n'
 o=subprocess.run(['dotnet',dll,'num'],input=i.encode(),capture_output=True).stdout.decode().split('\n')
 r=subprocess.run([host,'num'],input=i.encode(),capture_output=True).stdout.decode().split('\n')
+o,r=([compare.kind(l) if l.startswith('EX ') else l for l in x] for x in (o,r))
 bad=0
 for a,b,c in zip(L,o,r):
     # NaN sign/payload is outside the claim: neither language specifies it

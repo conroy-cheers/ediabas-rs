@@ -290,7 +290,7 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
     else {
         return stop("Interface not valid");
     };
-    ed.set_interface(interface)?;
+    ed.set_interface(interface);
 
     let to = out.clone();
     ed.on_progress(move |percent, info| {
@@ -318,7 +318,7 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
             i.set_connection(&o.port);
         }
     }
-    ed.set_config("EcuPath", Some(names::dir_name(&o.sgbd)))?;
+    ed.set_config("EcuPath", Some(names::dir_name(&o.sgbd)));
 
     let mut stored: Vec<Results> = Vec::new();
     for job in &o.jobs {
@@ -346,7 +346,7 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
                 if !o.compare || ed.last_error() == ErrorCode::NONE {
                     out.line(&format!("Job execution failed: {e}"));
                 }
-                if !(e.is_ediabas() && o.go_on) {
+                if !(e.code().is_some() && o.go_on) {
                     return Ok(false);
                 }
             }

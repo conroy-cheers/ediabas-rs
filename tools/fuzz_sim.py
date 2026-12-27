@@ -9,6 +9,8 @@ import random
 import subprocess
 import sys
 
+import compare
+
 OPS = "|&^+-*/"
 
 
@@ -100,6 +102,7 @@ def main():
             script.append(f"key\t{addr()}")
     data = "\n".join(script) + "\n"
     out = [subprocess.run(c + ["sim"], input=data, capture_output=True, text=True).stdout.split("\n") for c in (["dotnet", oracle], [port])]
+    out = [["EX " + compare.kind(a[3:]) if a.startswith("EX ") else a for a in o] for o in out]
     diff = [i for i in range(len(script)) if out[0][i:i + 1] != out[1][i:i + 1]]
     for i in diff[:8]:
         f = max(k for k in range(i + 1) if script[k].startswith("file"))

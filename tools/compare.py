@@ -3,9 +3,8 @@
 
 usage: compare.py <OracleHost.dll> <ediabas-host> <case file>
 
-Differences that are ignored on purpose (docs/EQUIVALENCE.md): the text of exceptions thrown by the
-.NET runtime itself, i.e. everything after the first line of a non-EDIABAS exception, and the sign
-and payload of NaN results.
+Differences that are ignored on purpose (docs/EQUIVALENCE.md): the sign and payload of NaN results,
+and the wording of errors without an EDIABAS code.  For these the kind is compared, see `KINDS`.
 """
 import os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,10 +12,72 @@ from concurrent.futures import ThreadPoolExecutor
 NAN = re.compile(r"F[7F]FF([0-9A-F]{13})$")
 
 
+# kind of an error: text of the original, text of the port
+KINDS = [
+    ("operand type", r"Invalid (input )?(data )?type|Invalid (address )?mode|Unable to cast", "operand of the wrong type"),
+    ("operand length", r"Invalid (data )?length", "operand of the wrong length"),
+    ("missing", r"Object reference not set", "missing operand|Initialization has failed|No results of job"),
+    (
+        "range",
+        r"Index was outside the bounds|(Source|Destination) array was not long|destinationIndex|^length \('|Index was out of range.*'index'",
+        "access outside of a buffer|malformed telegram or communication parameters|Malformed telegram",
+    ),
+    ("too short", r"array starting from the specified index|Index was out of range.*'startIndex'", "data too short for a number"),
+    ("digits", r"Rounding digits", "invalid number of digits"),
+    ("register", r"GetRegister: Opcode out of range", "invalid register"),
+    ("opcode", r"executeJob: Opcode out of range", "unknown opcode"),
+    ("unsupported", r"Function not implemented", "unsupported instruction"),
+    ("end of file", r"ReadAndDecryptBytes|ReadInt32|ReadAll\w+|GetJobList|Read(VersionInfos|Descriptions)|Unable to read file|^GetFileType$", "unexpected end of file"),
+    ("same name", r"item with the same key", "duplicate name|occurs twice"),
+    ("count", r"resulted in an overflow", "invalid number of entries"),
+    ("table size", r"Array dimensions exceeded", "table too large"),
+    ("time", r"Number must be either", "invalid waiting time"),
+    ("no interface", r"No communication class", "no interface"),
+    ("locked", r"Job is running", "setting is locked"),
+    ("aborted", r"executeJob aborted", "Job aborted"),
+    ("no file", r"File not found|Open SGBD failed", ": file not found"),
+    ("no variant", r"No variant found", "No variant found"),
+]
+# the original hides every error in an inherited job behind this one, except in the trace
+HIDDEN = re.compile(r"SGBD not found: |of base file '|Job aborted|executeJob aborted|base file not found")
+WRAPPER = re.compile(r"(executeJob|executeVJob|executeIdentJob|ExecuteExitJob|executeInitJob|opAddrMode|Actual value was .*|OpMult mult failure.*)$")
+
+
+def kind(text, hidden=True):
+    """Kind of an error with its text"""
+    if "Error occurred: EDIABAS_" in text:
+        return "Error occurred: EDIABAS_" + text.split("Error occurred: EDIABAS_")[1][:8]
+    if hidden and HIDDEN.search(text):
+        return "aborted or in a base file"
+    for name, theirs, ours in KINDS:
+        if re.search(f"{theirs}|{ours}", text, re.M):
+            return name
+    return text
+
+
+def kinds(lines):
+    """Lines of a trace with the kind of the errors.  The original writes several lines for one."""
+    out = []
+    error = None
+    for l in lines:
+        if error is not None:
+            if WRAPPER.match(l) or any(re.search(k[1], l) for k in KINDS) and not re.match(r"[<>]| \(|executeJob\(|ResolveSgbdFile", l):
+                error += "\n" + l
+                continue
+            out.append(head + kind(error, False))
+            error = None
+        m = re.match(r"((?:\w+ )*[Ee]xception: '?)(.*)", l)
+        if m:
+            head, error = m.groups()
+        else:
+            out.append(l)
+    return out + ([head + kind(error, False)] if error is not None else [])
+
+
 def normalise(line):
-    m = re.match(r'((?:JOB|RESOLVE|CASE)-EX (?:False )?")(.*)"$', line)
+    m = re.match(r'((?:JOB|RESOLVE|CASE)-EX (?:False |True )?")(.*)"$', line)
     if m:
-        return m.group(1) + m.group(2).split("\\u000D\\u000A")[0]
+        return m.group(1) + kind(m.group(2).replace("\\u000D\\u000A", "\n").replace("\\u000A", "\n"))
     m = NAN.search(line)
     if line.startswith("R ") and m and int(m.group(1), 16):
         return line[: m.start()] + "FNAN"

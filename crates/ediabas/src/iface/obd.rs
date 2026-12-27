@@ -11,10 +11,9 @@ use super::{
     adapter::{Bluetooth, CustomWifi},
     elm::ElmWifi,
 };
-use super::{index_error, log_words, update_answer_len, EdInterface, Simulation, IFH, NO_VOLTAGE};
-use crate::ctx::{Ctx, Log, LogLevel};
+use super::{log_answer_len, log_words, EdInterface, Failure, Result, Session, Simulation, IFH};
+use crate::ctx::{Ctx, Log};
 use crate::dotnet::starts_with_ignore_case;
-use crate::error::{Error, ErrorCode, Result};
 use crate::format::{string_to_float, string_to_value};
 use crate::simfile::SimAddr;
 use serialport::SerialPort;
@@ -122,6 +121,7 @@ impl LineStore {
 
 pub struct ObdInterface {
     kind: Kind,
+    session: Session,
     sim: Simulation,
     par: Option<Vec<u32>>,
     p: Params,
@@ -143,8 +143,8 @@ pub struct ObdInterface {
     dtc_status_override: i32,
     ecu_can_override: i32,
     disabled: Vec<i32>,
-    battery_voltage: i64,
-    ignition_voltage: i64,
+    battery_voltage: i32,
+    ignition_voltage: i32,
     features: LineFeatures,
 }
 
@@ -153,6 +153,7 @@ impl ObdInterface {
         let comm = Comm::new(kind, Log::none());
         ObdInterface {
             kind,
+            session: Session::default(),
             sim: Simulation::default(),
             par: None,
             p: Params::default(),
@@ -205,66 +206,59 @@ impl ObdInterface {
     }
 
     /// Returns the line to the store
-    fn release_line(&mut self, ctx: &Ctx) {
+    fn release_line(&mut self) {
         let line = std::mem::take(&mut self.comm().line);
-        ctx.env.lines().put(self.line_kind, line);
+        self.session.env.lines().put(self.line_kind, line);
         self.line_kind = LineKind::Serial;
         (self.control, self.dsr) = (None, None);
     }
 
     /// `StopCommThread`
-    fn stop_thread(&mut self, ctx: &mut Ctx) {
-        ctx.log(LogLevel::Ifh, || "Stop comm thread".into());
+    fn stop_thread(&mut self) {
+        self.session.log.text("Stop comm thread");
         if self.worker.is_some() {
-            self.push_settings(ctx);
+            self.push_settings();
         }
         if let Some(w) = self.worker.take() {
             w.stop();
         }
         if self.shared.frequent() != 0 {
-            ctx.log(LogLevel::Ifh, || "Stopping frequent mode".into());
+            self.session.log.text("Stopping frequent mode");
             self.comm().stop_frequent();
         }
     }
 
     /// `StartCommThread`
-    fn start_thread(&mut self, ctx: &mut Ctx) {
+    fn start_thread(&mut self) {
         if self.worker.is_none() {
-            ctx.log(LogLevel::Ifh, || "Start comm thread".into());
+            self.session.log.text("Start comm thread");
             self.worker = Worker::start(self.comm.clone()).ok();
         }
-        self.push_settings(ctx);
+        self.push_settings();
     }
 
     /// Makes the current parameters known to the communication thread
-    fn push_settings(&self, ctx: &Ctx) {
+    fn push_settings(&self) {
         *lock(&self.shared.settings) = Some(Settings {
             p: self.p.clone(),
             edic: self.edic.clone(),
-            no_retries: ctx
-                .config("RetryComm")
-                .is_some_and(|v| string_to_value(v).0 == 0),
-            sgbd_name: ctx.sgbd_name.clone(),
+            no_retries: self.session.live.no_retries,
+            sgbd_name: self.session.live.sgbd_name.clone(),
         });
     }
 
     /// Starts the thread if necessary and waits until it has done the request
-    fn request(
-        &mut self,
-        ctx: &mut Ctx,
-        command: Command,
-        send: Option<&[u8]>,
-    ) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
-        self.start_thread(ctx);
+    fn request(&mut self, command: Command, send: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.start_thread();
         let Some(w) = &self.worker else {
-            return Ok(Err(IFH(30)));
+            return Err(IFH(30).into());
         };
         if let Some(r) = w.request(command, send) {
-            return Ok(r);
+            return Ok(r?);
         }
         self.worker = None;
         self.comm().repair();
-        Err(index_error())
+        Err(Failure::Malformed)
     }
 
     /// The setting of baud rate and signals in the `CommParameter` setter
@@ -289,16 +283,13 @@ impl ObdInterface {
     }
 
     /// `GetDsrState`
-    fn dsr_state(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn dsr_state(&mut self) -> Result<bool> {
         let state = match (&self.control, &mut self.dsr) {
             (Some(c), _) => c.is_open().then_some(true),
             (None, Some(p)) => p.read_data_set_ready().ok(),
             (None, None) => None,
         };
-        if state.is_none() {
-            ctx.set_error(IFH(19))?;
-        }
-        Ok(state.unwrap_or(false))
+        state.ok_or(IFH(19).into())
     }
 
     fn is_edic(&self) -> bool {
@@ -318,20 +309,20 @@ impl ObdInterface {
         self.p.timeout_std = par[5] as i32;
         self.p.regen_time = par[6] as i32;
         // the original accepts 7 parameters for some concepts, but reads 8
-        self.p.timeout_tel_end = *par.get(7).ok_or_else(index_error)? as i32;
+        self.p.timeout_tel_end = *par.get(7).ok_or(Failure::Malformed)? as i32;
         Ok(())
     }
 
     /// `CommParameter` setter
-    fn apply_parameter(&mut self, ctx: &mut Ctx, new: Option<Vec<u32>>) -> Result<()> {
-        self.stop_thread(ctx);
+    fn apply_parameter(&mut self, new: Option<Vec<u32>>) -> Result<()> {
+        self.stop_thread();
         self.par = new;
         let par = self.par.clone();
         let edic_par = par.as_ref().is_some_and(|p| p.first() == Some(&0));
         if self.is_edic() {
             if let Some(p) = &par {
                 if p.is_empty() || (p.len() > 4 && p[0] == 0 && p[4] == 0) {
-                    log_words(ctx, p, || "EDIC CommParameter ignored".into());
+                    log_words(&self.session.log, p, || "EDIC CommParameter ignored".into());
                     return Ok(());
                 }
             }
@@ -359,10 +350,10 @@ impl ObdInterface {
         self.sim.addr = SimAddr::default();
         let Some(par) = par else { return Ok(()) };
         if par.is_empty() {
-            ctx.log(LogLevel::Ifh, || "*** Parameter length too short: 0".into());
-            return ctx.set_error(IFH(41));
+            self.session.log.text("*** Parameter length too short: 0");
+            return Err(IFH(41).into());
         }
-        log_words(ctx, &par, || {
+        log_words(&self.session.log, &par, || {
             format!(
                 "{} CommParameter Port={}, {}, BitBang={}",
                 self.interface_name(),
@@ -373,11 +364,13 @@ impl ObdInterface {
         });
         let concept = par[0];
         if let Some(d) = self.disabled.iter().find(|&&d| d as i64 == concept as i64) {
-            ctx.log(LogLevel::Ifh, || format!("*** Concept {d:04X} disabled"));
-            return ctx.set_error(IFH(14));
+            self.session
+                .log
+                .ifh(|| format!("*** Concept {d:04X} disabled"));
+            return Err(IFH(14).into());
         }
         let echo = self.comm().echo();
-        let simulation = Simulation::active(ctx);
+        let simulation = self.simulated();
         let n = par.len();
         let mut std_timeout = false;
         // settings of the line for the concepts, with DTR during idle times
@@ -387,14 +380,14 @@ impl ObdInterface {
         match concept {
             0x0000 => {
                 if !self.is_edic() {
-                    ctx.log(LogLevel::Ifh, || "*** No EDIC simulation mode".into());
-                    return ctx.set_error(IFH(14));
+                    self.session.log.text("*** No EDIC simulation mode");
+                    return Err(IFH(14).into());
                 }
                 if n < 5 {
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("*** Concept 0 parameter length too short: {n}")
-                    });
-                    return ctx.set_error(IFH(41));
+                    self.session
+                        .log
+                        .ifh(|| format!("*** Concept 0 parameter length too short: {n}"));
+                    return Err(IFH(41).into());
                 }
                 self.p.protocol = Some(match par[4] {
                     0x81 => Protocol::Kwp2000,
@@ -414,8 +407,10 @@ impl ObdInterface {
                         Line::Serial(_) => false,
                     };
                     if !done {
-                        ctx.log(LogLevel::Ifh, || format!("*** Set {name} protocol failed"));
-                        ctx.set_error(IFH(41))?;
+                        self.session
+                            .log
+                            .ifh(|| format!("*** Set {name} protocol failed"));
+                        self.session.tolerate(IFH(41))?;
                     }
                 }
                 self.p.send_set_dtr = true;
@@ -426,10 +421,10 @@ impl ObdInterface {
             1..=3 => {
                 if echo {
                     // only with ADS adapter
-                    return ctx.set_error(IFH(6));
+                    return Err(IFH(6).into());
                 }
                 if n < 7 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.eval_checksum(&par, 9);
                 let (len, protocol) = match concept {
@@ -459,7 +454,7 @@ impl ObdInterface {
             }
             5 | 6 => {
                 if n < 8 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.eval_checksum(&par, 9);
                 self.shared.set_answer_len([-1, 0]);
@@ -473,14 +468,14 @@ impl ObdInterface {
                 self.shared.set_connected(true);
             }
             0x010B => {
-                ctx.log(LogLevel::Ifh, || {
-                    "*** Concept KWP2000 standard not implemented".into()
-                });
-                return ctx.set_error(IFH(14));
+                self.session
+                    .log
+                    .text("*** Concept KWP2000 standard not implemented");
+                return Err(IFH(14).into());
             }
             0x010C => {
                 if n < 33 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.eval_checksum(&par, 33);
                 self.p.protocol = Some(Protocol::Kwp2000Bmw);
@@ -489,7 +484,7 @@ impl ObdInterface {
                 for (at, start) in [(9, false), (21, true)] {
                     let len = par[at] as i32;
                     if len > 11 {
-                        return ctx.set_error(IFH(41));
+                        return Err(IFH(41).into());
                     }
                     let tel = Tel::new(&par[at + 1..][..len.max(0) as usize]);
                     *if start {
@@ -504,7 +499,7 @@ impl ObdInterface {
             }
             0x010D => {
                 if n < 7 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.eval_checksum(&par, 21);
                 self.p.protocol = Some(Protocol::Kwp2000S);
@@ -514,12 +509,12 @@ impl ObdInterface {
                 self.p.regen_time = par[3] as i32;
                 self.p.timeout_tel_end = par[4] as i32;
                 self.p.interbyte_time = par[5] as i32;
-                self.p.timeout_nr78 = *par.get(7).ok_or_else(index_error)? as i32;
+                self.p.timeout_nr78 = *par.get(7).ok_or(Failure::Malformed)? as i32;
                 self.p.retry_nr78 = par[6] as i32;
             }
             0x010F => {
                 if n < 7 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.eval_checksum(&par, 7);
                 self.p.protocol = Some(Protocol::BmwFast);
@@ -533,7 +528,7 @@ impl ObdInterface {
             }
             0x0110 => {
                 if n < 30 {
-                    return ctx.set_error(IFH(41));
+                    return Err(IFH(41).into());
                 }
                 self.p.protocol = Some(Protocol::BmwFast);
                 dtr = echo;
@@ -546,26 +541,26 @@ impl ObdInterface {
                 self.p.retry_nr78 = par[10] as i32;
             }
             _ => {
-                ctx.log(LogLevel::Ifh, || {
-                    format!("*** Concept not implemented: {concept:04X}")
-                });
-                return ctx.set_error(IFH(14));
+                self.session
+                    .log
+                    .ifh(|| format!("*** Concept not implemented: {concept:04X}"));
+                return Err(IFH(14).into());
             }
         }
         if std_timeout && self.p.timeout_std <= 0 {
             self.p.timeout_std = DEFAULT_STD_TIMEOUT;
-            ctx.log(LogLevel::Ifh, || {
-                format!("No timeout specified, using: {DEFAULT_STD_TIMEOUT}")
-            });
+            self.session
+                .log
+                .ifh(|| format!("No timeout specified, using: {DEFAULT_STD_TIMEOUT}"));
         }
         if simulation {
             return Ok(());
         }
-        self.start_thread(ctx);
+        self.start_thread();
         if self.set_line(baud, even, dtr) {
             return Ok(());
         }
-        ctx.set_error(IFH(41))
+        Err(IFH(41).into())
     }
 
     fn kwp_times(&mut self, par: &[u32]) {
@@ -577,17 +572,15 @@ impl ObdInterface {
         self.p.retry_nr78 = par[6] as i32;
     }
 
-    /// EDIC commands selected by the second answer length; `Ok(None)` for data transmission
-    fn edic_command(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-        let done = Ok(Some(Some(Vec::new())));
+    /// EDIC commands selected by the second answer length; `false` for data transmission
+    fn edic_command(&mut self, send: &[u8]) -> Result<bool> {
         let command = self.shared.answer_len(1);
         if command == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if self.p.protocol == Some(Protocol::Unsupported) {
-            ctx.log(LogLevel::Ifh, || "*** EDIC transport unsupported".into());
-            ctx.set_error(IFH(11))?;
-            return Ok(Some(None));
+            self.session.log.text("*** EDIC transport unsupported");
+            return Err(IFH(11).into());
         }
         let par = self.par.clone().unwrap_or_default();
         let is = |len: usize, protocol: u32| par.len() >= len && par[4] == protocol;
@@ -599,7 +592,7 @@ impl ObdInterface {
         };
         let tel = |i: usize, len: u8| -> Result<Tel> {
             Ok(Tel::new(
-                par.get(i..i + len as usize).ok_or_else(index_error)?,
+                par.get(i..i + len as usize).ok_or(Failure::Malformed)?,
             ))
         };
         match command as u16 {
@@ -609,9 +602,9 @@ impl ObdInterface {
                     self.edic.ecu = par[5] as u8;
                     self.sim.addr.ecu = Some(self.edic.ecu as i32);
                     let (t, e) = (self.edic.tester, self.edic.ecu);
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("EDIC Tester: {t:02X}, Ecu: {e:02X}")
-                    });
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC Tester: {t:02X}, Ecu: {e:02X}"));
                     let list = |a: usize, b: usize| {
                         (a..b)
                             .step_by(2)
@@ -619,27 +612,28 @@ impl ObdInterface {
                             .collect::<Vec<_>>()
                             .join(" ")
                     };
-                    ctx.log(LogLevel::Ifh, || format!("EDIC W1-W5: {}", list(23, 35)));
-                    ctx.log(LogLevel::Ifh, || format!("EDIC P1-P4: {}", list(35, 43)));
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC W1-W5: {}", list(23, 35)));
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC P1-P4: {}", list(35, 43)));
                     self.edic.w1 = word(23);
                     self.edic.w2 = word(25);
                     self.edic.w3 = word(27);
                     self.edic.w4a = word(29);
                     self.edic.w4 = word(31);
                     self.edic.tester_present_time = word(60);
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("EDIC Tester present time: {}", word(60))
-                    });
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC Tester present time: {}", word(60)));
                     if self.p.tester_present.len > 11 {
-                        ctx.set_error(IFH(10))?;
-                        return Ok(Some(None));
+                        return Err(IFH(10).into());
                     }
                     self.edic.tester_present = tel(49, par[47] as u8)?;
-                    ctx.log_data(
-                        LogLevel::Ifh,
-                        self.edic.tester_present.data(),
-                        "EDIC tester present",
-                    );
+                    self.session
+                        .log
+                        .data(self.edic.tester_present.data(), "EDIC tester present");
                     self.shared.set_retry(Some(KWP1281_INIT_LONG_DELAY), 1);
                     self.p.timeout_std = word(37);
                     self.p.timeout_tel_end = word(35);
@@ -652,7 +646,7 @@ impl ObdInterface {
                     self.p.timeout_nr78 = 5000;
                     self.p.retry_nr78 = 50;
                 }
-                done
+                Ok(true)
             }
             2 => {
                 if is(6, 0x81) {
@@ -667,9 +661,9 @@ impl ObdInterface {
                         wake: Some(self.edic.wake as i32),
                     };
                     let w = self.edic.wake;
-                    ctx.log(LogLevel::Ifh, || format!("EDIC Wake: {w:02X}"));
+                    self.session.log.ifh(|| format!("EDIC Wake: {w:02X}"));
                 }
-                done
+                Ok(true)
             }
             4 => {
                 if is(74, 0xA5) {
@@ -679,9 +673,9 @@ impl ObdInterface {
                         ecu: Some(e as i32),
                         wake: Some(w as i32),
                     };
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("EDIC CAN: {w:02X}, Tester: {t:02X}, Ecu: {e:02X}")
-                    });
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC CAN: {w:02X}, Tester: {t:02X}, Ecu: {e:02X}"));
                     self.shared.set_retry(None, 3);
                     self.p.timeout_std = 600;
                     self.p.timeout_tel_end = 200;
@@ -695,51 +689,50 @@ impl ObdInterface {
                     self.p.retry_nr78 = 50;
                     *lock(&self.shared.key_bytes) = vec![0xDA, 0x8F, w, 0x54, 0x50];
                 }
-                done
+                Ok(true)
             }
             0x91 => {
                 if is(86, 0xAA) && send.len() >= 15 && send[1] == 0xAA {
-                    let hi = *send.get(15).ok_or_else(index_error)?;
+                    let hi = *send.get(15).ok_or(Failure::Malformed)?;
                     self.edic.tester_can = u16::from_le_bytes([send[14], hi]);
                     self.edic.ecu_can = u16::from_le_bytes([send[10], send[11]]);
                     self.sim.addr.ecu = Some(self.edic.ecu_can as i32);
                     let (t, e) = (self.edic.tester_can, self.edic.ecu_can);
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("EDIC ISO-TP: Tester: {t:03X}, Ecu: {e:03X}")
-                    });
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC ISO-TP: Tester: {t:03X}, Ecu: {e:03X}"));
                     self.edic.tester_present_time = word(72);
-                    ctx.log(LogLevel::Ifh, || {
-                        format!("EDIC Tester present time: {}", word(72))
-                    });
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC Tester present time: {}", word(72)));
                     if self.p.tester_present.len > 10 {
-                        ctx.set_error(IFH(10))?;
-                        return Ok(Some(None));
+                        return Err(IFH(10).into());
                     }
                     self.edic.tester_present = tel(77, par[76] as u8)?;
-                    ctx.log_data(
-                        LogLevel::Ifh,
-                        self.edic.tester_present.data(),
-                        "EDIC tester present",
-                    );
+                    self.session
+                        .log
+                        .data(self.edic.tester_present.data(), "EDIC tester present");
                     self.shared.set_retry(None, 3);
                     self.p.timeout_std = long(48);
                     self.p.timeout_nr78 = long(56);
                     let (a, b) = (self.p.timeout_std, self.p.timeout_nr78);
-                    ctx.log(LogLevel::Ifh, || format!("EDIC UDS P2={a}, P2Ext={b}"));
+                    self.session
+                        .log
+                        .ifh(|| format!("EDIC UDS P2={a}, P2Ext={b}"));
                     self.p.retry_nr78 = 50;
                     self.p.timeout_tel_end = 200;
                     self.p.interbyte_time = 0;
                     self.p.regen_time = 0;
                 }
-                done
+                Ok(true)
             }
-            0x10 | 0x82 | 0x84 => Ok(None),
-            _ => done,
+            0x10 | 0x82 | 0x84 => Ok(false),
+            _ => Ok(true),
         }
     }
 
     /// Data transmission in simulation mode
-    fn transmit_simulated(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn transmit_simulated(&mut self, send: &[u8]) -> Result<Vec<u8>> {
         let mut request = send.to_vec();
         let mut addr = self.sim.addr;
         let protocol = self.p.protocol;
@@ -747,51 +740,53 @@ impl ObdInterface {
             if send.is_empty() {
                 // tester present check
                 if self.edic.tester_present.len > 0 {
-                    let r = self
-                        .sim
-                        .transmit(ctx, self.edic.tester_present.data(), addr, false)?;
+                    let r = self.sim.transmit(
+                        &self.session.log,
+                        self.edic.tester_present.data(),
+                        addr,
+                        false,
+                    )?;
                     if matches!(r.as_deref(), Some([0x7E]) | Some([0x7E, 0xF1])) {
-                        return Ok(Some(Vec::new()));
+                        return Ok(Vec::new());
                     }
-                    ctx.set_error(IFH(9))?;
-                    return Ok(None);
+                    return Err(IFH(9).into());
                 }
-                return Ok(Some(Vec::new()));
+                return Ok(Vec::new());
             }
             if self.dtc_status_override >= 0 && request == [0x19, 0x02, 0x0C] {
                 request[2] = self.dtc_status_override as u8;
                 let v = request[2];
-                ctx.log(LogLevel::Ifh, || {
-                    format!("Overriding UDS DTC status with {v:02X}")
-                });
+                self.session
+                    .log
+                    .ifh(|| format!("Overriding UDS DTC status with {v:02X}"));
             }
             if self.ecu_can_override >= 0 {
                 let v = self.ecu_can_override;
                 addr.ecu = Some(v);
-                ctx.log(LogLevel::Ifh, || {
-                    format!("Overriding UDS ECU CAN ID with {v:04X}")
-                });
+                self.session
+                    .log
+                    .ifh(|| format!("Overriding UDS ECU CAN ID with {v:04X}"));
             }
         } else if self.is_edic() && send.is_empty() && protocol == Some(Protocol::Tp20) {
-            let r = self.sim.transmit(ctx, &[0x3E], addr, false)?;
+            let r = self.sim.transmit(&self.session.log, &[0x3E], addr, false)?;
             if matches!(r.as_deref(), Some([0x81, 0xF1, _, 0x7E, _])) {
-                return Ok(Some(Vec::new()));
+                return Ok(Vec::new());
             }
-            ctx.set_error(IFH(9))?;
-            return Ok(None);
+            return Err(IFH(9).into());
         } else if self.is_edic() && send.is_empty() && protocol == Some(Protocol::Kwp2000) {
-            if self.sim.key_bytes(ctx, addr)?.is_none() {
-                ctx.set_error(IFH(9))?;
-                return Ok(None);
+            if self.sim.key_bytes(&self.session.log, addr)?.is_none() {
+                return Err(IFH(9).into());
             }
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
-        let Some(answer) =
-            self.sim
-                .transmit(ctx, &request, addr, protocol == Some(Protocol::BmwFast))?
+        let Some(answer) = self.sim.transmit(
+            &self.session.log,
+            &request,
+            addr,
+            protocol == Some(Protocol::BmwFast),
+        )?
         else {
-            ctx.set_error(IFH(9))?;
-            return Ok(None);
+            return Err(IFH(9).into());
         };
         if self.is_edic() && protocol == Some(Protocol::IsoTp) {
             let mut r = vec![0; ISO_TP_RESPONSE_OFFSET];
@@ -800,22 +795,30 @@ impl ObdInterface {
             r[16] = answer.len() as u8;
             r[17] = (answer.len() >> 8) as u8;
             r.extend(answer);
-            return Ok(Some(r));
+            return Ok(r);
         }
-        Ok(Some(answer))
+        Ok(answer)
     }
 
-    /// Fails with IFH-0056 (and `false` if that is masked) without a connection.
-    fn check_connected(&self, ctx: &mut Ctx) -> Result<bool> {
-        if self.connected(ctx) {
-            return Ok(true);
+    /// Fails with IFH-0056 without a connection.
+    fn check_connected(&self) -> Result<()> {
+        if self.connected() {
+            Ok(())
+        } else {
+            Err(IFH(56).into())
         }
-        ctx.set_error(IFH(56))?;
-        Ok(false)
+    }
+
+    fn simulated(&self) -> bool {
+        self.session.live.simulation().is_some()
     }
 }
 
 impl EdInterface for ObdInterface {
+    fn session(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     fn set_connection(&mut self, port: &str) {
         self.com_port = port.into();
     }
@@ -827,22 +830,23 @@ impl EdInterface for ObdInterface {
         &mut self.sim
     }
 
-    fn configure(&mut self, ctx: &mut Ctx) {
+    fn configure(&mut self, config: &Ctx, session: Session) {
+        self.session = session;
         // `StopCommThread` has no trace yet
         if let Some(w) = self.worker.take() {
             w.stop();
         }
         self.comm().stop_frequent();
-        let number = |n: &str| ctx.config(n).map(|v| string_to_value(v).0);
+        let number = |n: &str| config.config(n).map(|v| string_to_value(v).0);
         let mut c = lock(&self.comm);
-        c.log = ctx.trace();
+        c.log = self.session.log.clone();
         (c.valid_kline, c.valid_can) = (false, false);
         let port = match self.kind {
             Kind::Obd => None,
-            Kind::Edic => ctx.config("EdicComPort"),
-            Kind::Ads => ctx.config("AdsComPort"),
+            Kind::Edic => config.config("EdicComPort"),
+            Kind::Ads => config.config("AdsComPort"),
         };
-        if let Some(p) = port.or(ctx.config("ObdComPort")) {
+        if let Some(p) = port.or(config.config("ObdComPort")) {
             self.com_port = p.into();
         }
         if let Some(v) = number("ObdUdsDtcStatusOverride") {
@@ -851,13 +855,13 @@ impl EdInterface for ObdInterface {
         if let Some(v) = number("ObdUdsEcuCanIdOverride") {
             self.ecu_can_override = v as i32;
         }
-        if let Some(v) = ctx.config("ObdDisabledConcepts") {
+        if let Some(v) = config.config("ObdDisabledConcepts") {
             self.disabled = v.split(':').map(|p| string_to_value(p).0 as i32).collect();
         }
-        if let Some(v) = ctx.config("ObdDtrTimeCorrCom") {
+        if let Some(v) = config.config("ObdDtrTimeCorrCom") {
             c.dtr_corr_com = string_to_float(v).0;
         }
-        if let Some(v) = ctx.config("ObdDtrTimeCorrFtdi") {
+        if let Some(v) = config.config("ObdDtrTimeCorrFtdi") {
             c.dtr_corr_ftdi = string_to_float(v).0;
         }
         if let Some(v) = number("ObdAddRecTimeout") {
@@ -870,34 +874,34 @@ impl EdInterface for ObdInterface {
             c.tester_can_override = v as i32;
         }
         if let Some(v) = number("ObdBatteryVoltage") {
-            self.battery_voltage = v as i32 as i64;
+            self.battery_voltage = v as i32;
         }
         if let Some(v) = number("ObdIgnitionVoltage") {
-            self.ignition_voltage = v as i32 as i64;
+            self.ignition_voltage = v as i32;
         }
         (c.dtc_status_override, c.ecu_can_override) =
             (self.dtc_status_override, self.ecu_can_override);
         self.params_text = c.describe();
     }
 
-    fn connect(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn connect(&mut self) -> Result<()> {
         self.par = None;
         self.shared.set_answer_len([0; 2]);
         let kind = self.interface_type().to_string();
-        self.sim.load_interface(ctx, &kind);
+        self.sim.load_interface(&mut self.session, &kind);
         self.shared.repeats.store(0, SeqCst);
-        if Simulation::active(ctx) {
-            return Ok(true);
+        if self.simulated() {
+            return Ok(());
         }
-        self.release_line(ctx);
+        self.release_line();
         self.line_kind = LineKind::of(&self.com_port);
         self.last_kind = self.line_kind;
         self.has_ignition_status = false;
-        let log = ctx.trace();
-        let mut line = ctx.env.lines().take(self.line_kind, &log);
+        let log = self.session.log.clone();
+        let mut line = self.session.env.lines().take(self.line_kind, &log);
         let opened = match &mut line {
             Line::Adapter(a) => {
-                a.set_keep_open(keep_open(ctx));
+                a.set_keep_open(self.session.live.keep_open);
                 self.connected = a.connect(&self.com_port);
                 self.control = Some(a.control());
                 self.has_ignition_status = a.has_ignition_status();
@@ -922,101 +926,99 @@ impl EdInterface for ObdInterface {
         c.features = self.features;
         c.connected();
         drop(c);
-        if !opened {
-            ctx.set_error(IFH(18))?;
+        if opened {
+            Ok(())
+        } else {
+            Err(IFH(18).into())
         }
-        Ok(opened)
     }
 
-    fn disconnect(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        self.stop_thread(ctx);
+    fn disconnect(&mut self) -> Result<()> {
+        self.stop_thread();
         self.sim.unload_interface();
-        if Simulation::active(ctx) {
-            return Ok(true);
+        if self.simulated() {
+            return Ok(());
         }
         self.connected = false;
         if self.line_kind != self.last_kind {
             // a repeated disconnect goes to the adapter as well
             self.line_kind = self.last_kind;
-            let line = ctx.env.lines().take(self.line_kind, &ctx.trace());
+            let line = self
+                .session
+                .env
+                .lines()
+                .take(self.line_kind, &self.session.log);
             self.comm().line = line;
         }
-        let ok = match &mut self.comm().line {
+        match &mut self.comm().line {
             Line::Adapter(a) => {
-                a.set_keep_open(keep_open(ctx));
-                a.disconnect()
+                a.set_keep_open(self.session.live.keep_open);
+                a.disconnect();
             }
-            Line::Serial(s) => {
-                s.close();
-                true
-            }
-        };
-        self.release_line(ctx);
-        Ok(ok)
-    }
-
-    fn reset(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        self.check_connected(ctx)?;
-        self.apply_parameter(ctx, None)?;
-        Ok(true)
-    }
-
-    fn boot(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        if !self.is_edic() && self.shared.frequent() != 0 {
-            ctx.log(LogLevel::Ifh, || {
-                "Ignoring interface boot in frequent mode".into()
-            });
-            return Ok(false);
+            Line::Serial(s) => s.close(),
         }
-        self.apply_parameter(ctx, None)?;
-        Ok(true)
+        self.release_line();
+        Ok(())
     }
 
-    fn connected(&self, ctx: &Ctx) -> bool {
-        if Simulation::active(ctx) {
+    fn reset(&mut self) -> Result<()> {
+        if !self.connected() {
+            self.session.tolerate(IFH(56))?;
+        }
+        self.apply_parameter(None)
+    }
+
+    fn boot(&mut self) -> Result<()> {
+        if !self.is_edic() && self.shared.frequent() != 0 {
+            self.session
+                .log
+                .text("Ignoring interface boot in frequent mode");
+            return Ok(());
+        }
+        self.apply_parameter(None)
+    }
+
+    fn connected(&self) -> bool {
+        if self.simulated() {
             return self.sim.connected;
         }
         // without an adapter the serial port decides
         self.connected || self.dsr.is_some()
     }
 
-    fn transmit_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
         if self.is_edic() {
             if self.shared.answer_len(1) == 0x84 {
-                self.stop_frequent(ctx)?;
+                self.stop_frequent()?;
             }
             if self.shared.frequent() != 0 {
-                ctx.log(LogLevel::Ifh, || "*** Frequent mode active".into());
-                ctx.set_error(IFH(6))?;
-                return Ok(None);
+                self.session.log.text("*** Frequent mode active");
+                return Err(IFH(6).into());
             }
-            ctx.log_data(LogLevel::Ifh, send, "Send EDIC");
-            if let Some(r) = self.edic_command(ctx, send)? {
-                return Ok(r);
+            self.session.log.data(send, "Send EDIC");
+            if self.edic_command(send)? {
+                return Ok(Vec::new());
             }
         } else if self.shared.frequent() != 0 {
-            ctx.log(LogLevel::Ifh, || {
-                "Frequent mode active, stopping before transmission".into()
-            });
-            self.stop_frequent(ctx)?;
+            self.session
+                .log
+                .text("Frequent mode active, stopping before transmission");
+            self.stop_frequent()?;
         }
         if self.par.is_none() {
-            ctx.set_error(IFH(6))?;
-            return Ok(None);
+            return Err(IFH(6).into());
         }
         if send.len() > TRANS_BUFFER_SIZE {
-            ctx.set_error(IFH(31))?;
-            return Ok(None);
+            return Err(IFH(31).into());
         }
-        if Simulation::active(ctx) {
-            return self.transmit_simulated(ctx, send);
+        if self.simulated() {
+            return self.transmit_simulated(send);
         }
-        let r = self.request(ctx, Command::SingleTransmit, Some(send))?;
-        r.map(Some).or_else(|e| ctx.set_error(e).map(|_| None))
+        self.request(Command::SingleTransmit, Some(send))
     }
 
-    fn transmit_frequent(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<bool> {
-        ctx.log_data(LogLevel::Ifh, send, "Send Frequent");
+    fn transmit_frequent(&mut self, send: &[u8]) -> Result<()> {
+        self.session.log.data(send, "Send Frequent");
         if self.par.is_none() || !self.p.support_frequent || send.is_empty() {
             if self.par.is_some() {
                 let m = if self.p.support_frequent {
@@ -1024,75 +1026,64 @@ impl EdInterface for ObdInterface {
                 } else {
                     "Frequent not supported"
                 };
-                ctx.log(LogLevel::Ifh, || m.into());
+                self.session.log.text(m);
             }
-            ctx.set_error(IFH(6))?;
-            return Ok(false);
+            return Err(IFH(6).into());
         }
-        if Simulation::active(ctx) {
+        if self.simulated() {
             self.sim.frequent = None;
             let addr = self.sim.addr;
-            self.sim.frequent = self.sim.transmit(ctx, send, addr, false)?;
-            return Ok(true);
+            self.sim.frequent = self.sim.transmit(&self.session.log, send, addr, false)?;
+            return Ok(());
         }
         if self.is_edic() && self.shared.frequent() != 0 {
-            ctx.log(LogLevel::Ifh, || "Frequent mode active".into());
-            ctx.set_error(IFH(6))?;
-            return Ok(false);
+            self.session.log.text("Frequent mode active");
+            return Err(IFH(6).into());
         }
         if send.len() > TRANS_BUFFER_SIZE {
-            return Err(Error::msg("Destination array was not long enough."));
+            return Err(Failure::Malformed);
         }
-        if let Err(e) = self.request(ctx, Command::FrequentMode, Some(send))? {
-            ctx.set_error(e)?;
-            return Ok(false);
-        }
-        ctx.log(LogLevel::Ifh, || "Frequent mode started".into());
-        Ok(true)
+        self.request(Command::FrequentMode, Some(send))?;
+        self.session.log.text("Frequent mode started");
+        Ok(())
     }
 
-    fn receive_frequent(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        ctx.log(LogLevel::Ifh, || "ReceiveFrequent".into());
+    fn receive_frequent(&mut self) -> Result<Vec<u8>> {
+        self.session.log.text("ReceiveFrequent");
         if self.par.is_none() {
-            ctx.set_error(IFH(6))?;
-            return Ok(None);
+            return Err(IFH(6).into());
         }
         if !self.p.support_frequent {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
-        if Simulation::active(ctx) {
-            return Ok(Some(self.sim.frequent.clone().unwrap_or_default()));
+        if self.simulated() {
+            return Ok(self.sim.frequent.clone().unwrap_or_default());
         }
         if self.is_edic() && self.shared.frequent() == 0 {
-            ctx.log(LogLevel::Ifh, || "Frequent mode not active".into());
-            return Ok(Some(Vec::new()));
+            self.session.log.text("Frequent mode not active");
+            return Ok(Vec::new());
         }
-        match self.request(ctx, Command::SingleTransmit, Some(&[]))? {
-            Ok(r) => {
-                ctx.log_data(LogLevel::Ifh, &r, "Frequent");
-                Ok(Some(r))
-            }
-            Err(e) => ctx.set_error(e).map(|_| None),
-        }
+        let r = self.request(Command::SingleTransmit, Some(&[]))?;
+        self.session.log.data(&r, "Frequent");
+        Ok(r)
     }
 
-    fn stop_frequent(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        ctx.log(LogLevel::Ifh, || "StopFrequent".into());
+    fn stop_frequent(&mut self) -> Result<()> {
+        self.session.log.text("StopFrequent");
         self.sim.frequent = None;
-        if !Simulation::active(ctx) {
+        if !self.simulated() {
             if !self.is_edic() {
-                self.stop_thread(ctx);
-            } else if let Err(e) = self.request(ctx, Command::FrequentMode, Some(&[]))? {
-                ctx.set_error(e)?;
-                return Ok(false);
+                self.stop_thread();
+            } else {
+                self.request(Command::FrequentMode, Some(&[]))?;
             }
-            ctx.log(LogLevel::Ifh, || "Frequent mode stopped".into());
+            self.session.log.text("Frequent mode stopped");
         }
-        Ok(true)
+        Ok(())
     }
 
-    fn raw_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>> {
-        ctx.log_data(LogLevel::Ifh, send, "Send Raw");
+    fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
+        self.session.log.data(send, "Send Raw");
         let r: Vec<u8> = match (self.is_edic(), send) {
             (true, [0xF1, 0x07]) => vec![0x00, 0x00, 0xFF],
             (true, [0x2E, 0x00]) => {
@@ -1107,16 +1098,16 @@ impl EdInterface for ObdInterface {
             (false, [0xF1, 0x07]) => vec![0x05, 0x03, 0x00],
             _ => Vec::new(),
         };
-        ctx.log_data(LogLevel::Ifh, &r, "Resp Raw");
-        Ok(Some(r))
+        self.session.log.data(&r, "Resp Raw");
+        Ok(r)
     }
 
-    fn set_comm_parameter(&mut self, ctx: &mut Ctx, par: Option<Vec<u32>>) -> Result<()> {
-        self.apply_parameter(ctx, par)
+    fn set_comm_parameter(&mut self, par: Option<Vec<u32>>) -> Result<()> {
+        self.apply_parameter(par)
     }
 
-    fn transmit_cancel(&mut self, ctx: &mut Ctx, cancel: bool) {
-        if let (Some(c), false) = (&self.control, Simulation::active(ctx)) {
+    fn transmit_cancel(&mut self, cancel: bool) {
+        if let (Some(c), false) = (&self.control, self.simulated()) {
             c.set_cancel(cancel);
         }
     }
@@ -1135,13 +1126,9 @@ impl EdInterface for ObdInterface {
         }
     }
 
-    fn set_comm_answer_len(&mut self, ctx: &mut Ctx, len: &[i16]) -> Result<()> {
-        let mut l = [0; 2];
-        update_answer_len(ctx, &mut l, len);
-        if len.len() >= 2 {
-            self.shared.set_answer_len(l);
-        }
-        Ok(())
+    fn set_comm_answer_len(&mut self, len: [i16; 2]) {
+        self.shared.set_answer_len(len);
+        log_answer_len(&self.session.log, len);
     }
 
     fn interface_type(&self) -> &str {
@@ -1166,120 +1153,105 @@ impl EdInterface for ObdInterface {
         }
     }
 
-    fn key_bytes(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        ctx.log(LogLevel::Ifh, || "Read key bytes".into());
-        if !self.check_connected(ctx)? {
-            return Ok(None);
-        }
-        let simulation = Simulation::active(ctx);
+    fn key_bytes(&mut self) -> Result<Vec<u8>> {
+        self.session.log.text("Read key bytes");
+        self.check_connected()?;
+        let simulation = self.simulated();
         if !simulation {
-            self.start_thread(ctx);
+            self.start_thread();
         }
         if self.par.is_none() || !self.p.has_key_bytes {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
         let stored = |s: &Shared| lock(&s.key_bytes).clone();
         let r = if simulation {
             let addr = self.sim.addr;
-            match self.sim.key_bytes(ctx, addr)? {
+            match self.sim.key_bytes(&self.session.log, addr)? {
                 Some(k) => k,
-                None if stored(&self.shared).is_empty() => return Ok(Some(Vec::new())),
+                None if stored(&self.shared).is_empty() => return Ok(Vec::new()),
                 None => stored(&self.shared),
             }
         } else {
             if !self.shared.connected() {
                 // starts the communication with the telegram of the last request
-                if let Err(e) = self.request(ctx, Command::SingleTransmit, None)? {
-                    ctx.set_error(e)?;
-                    return Ok(Some(Vec::new()));
-                }
+                self.request(Command::SingleTransmit, None)?;
             }
             stored(&self.shared)
         };
-        ctx.log_data(LogLevel::Ifh, &r, "KeyBytes");
-        Ok(Some(r))
+        self.session.log.data(&r, "KeyBytes");
+        Ok(r)
     }
 
-    fn state(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        if !self.check_connected(ctx)? {
-            return Ok(None);
-        }
-        Ok(Some(vec![
-            0x00,
-            if self.dsr_state(ctx)? { 0x00 } else { 0x30 },
-        ]))
+    fn state(&mut self) -> Result<Vec<u8>> {
+        self.check_connected()?;
+        Ok(vec![0x00, if self.dsr_state()? { 0x00 } else { 0x30 }])
     }
 
-    fn loop_test(&mut self, ctx: &mut Ctx) -> Result<u32> {
-        ctx.log(LogLevel::Ifh, || "Loop test".into());
-        Ok(self.check_connected(ctx)? as u32)
+    fn loop_test(&mut self) -> Result<bool> {
+        self.session.log.text("Loop test");
+        self.check_connected().map(|()| true)
     }
 
-    fn battery_voltage(&mut self, ctx: &mut Ctx) -> Result<i64> {
-        ctx.log(LogLevel::Ifh, || "Read battery voltage".into());
-        if Simulation::active(ctx) {
-            return self.sim.ubat(ctx);
+    fn battery_voltage(&mut self) -> Result<i32> {
+        self.session.log.text("Read battery voltage");
+        if self.simulated() {
+            return self.sim.ubat();
         }
-        if !self.check_connected(ctx)? {
-            return Ok(NO_VOLTAGE);
-        }
-        let voltage = if self.dsr_state(ctx)? {
+        self.check_connected()?;
+        let voltage = if self.dsr_state()? {
             self.battery_voltage
         } else {
             0
         };
-        ctx.log(LogLevel::Ifh, || format!("Battery voltage: {voltage}"));
+        self.session
+            .log
+            .ifh(|| format!("Battery voltage: {voltage}"));
         Ok(voltage)
     }
 
-    fn ignition_voltage(&mut self, ctx: &mut Ctx) -> Result<i64> {
-        ctx.log(LogLevel::Ifh, || "Read ignition voltage".into());
-        if Simulation::active(ctx) {
-            return self.sim.ignition(ctx);
+    fn ignition_voltage(&mut self) -> Result<i32> {
+        self.session.log.text("Read ignition voltage");
+        if self.simulated() {
+            return self.sim.ignition();
         }
-        if !self.check_connected(ctx)? {
-            return Ok(NO_VOLTAGE);
-        }
+        self.check_connected()?;
         let fast = self.p.protocol == Some(Protocol::BmwFast);
         if !self.has_ignition_status || self.is_edic() || (self.p.protocol.is_some() && !fast) {
-            let voltage = if self.dsr_state(ctx)? {
+            let voltage = if self.dsr_state()? {
                 self.ignition_voltage
             } else {
                 0
             };
-            ctx.log(LogLevel::Ifh, || {
-                format!("Ignition voltage from DSR: {voltage}")
-            });
+            self.session
+                .log
+                .ifh(|| format!("Ignition voltage from DSR: {voltage}"));
             return Ok(voltage);
         }
-        ctx.log(LogLevel::Ifh, || {
-            "Read ignition status from interface".into()
-        });
+        self.session.log.text("Read ignition status from interface");
         if !fast {
             self.p.protocol = Some(Protocol::BmwFast);
             if let Line::Adapter(a) = &mut self.comm().line {
                 if !a.set_config(LineConfig::new(LineProtocol::Uart, 115200, false)) {
-                    ctx.log(LogLevel::Ifh, || "Set interface func failed".into());
+                    self.session.log.text("Set interface func failed");
                     return Ok(0);
                 }
             }
         }
-        let Ok(r) = self.request(
-            ctx,
-            Command::SingleTransmit,
-            Some(&[0x82, 0xF1, 0xF1, 0xFA, 0xFA]),
-        )?
-        else {
-            ctx.log(LogLevel::Ifh, || {
-                "Read ignition status failed, assume active".into()
-            });
-            return Ok(self.ignition_voltage);
+        let request = [0x82, 0xF1, 0xF1, 0xFA, 0xFA];
+        let r = match self.request(Command::SingleTransmit, Some(&request)) {
+            Ok(r) => r,
+            Err(Failure::Code(_)) => {
+                let m = "Read ignition status failed, assume active";
+                self.session.log.text(m);
+                return Ok(self.ignition_voltage);
+            }
+            Err(e) => return Err(e),
         };
         let on = match r[..] {
             [_, _, _, 0xFA, status, value, _, ..] => {
                 // CAN enabled and status present, else K-line
                 let present = status & 0x03 == 0x03;
-                ctx.log(LogLevel::Ifh, || {
+                self.session.log.ifh(|| {
                     if present {
                         "Status present"
                     } else {
@@ -1290,20 +1262,14 @@ impl EdInterface for ObdInterface {
                 !present || value & 0x0C == 0x04
             }
             _ => {
-                ctx.log_data(LogLevel::Ifh, &r, "Ignition RxData");
+                self.session.log.data(&r, "Ignition RxData");
                 false
             }
         };
         let voltage = if on { self.ignition_voltage } else { 0 };
-        ctx.log(LogLevel::Ifh, || format!("Ignition voltage: {voltage}"));
+        self.session
+            .log
+            .ifh(|| format!("Ignition voltage: {voltage}"));
         Ok(voltage)
     }
-}
-
-/// `ObdKeepConnectionOpen`
-fn keep_open(ctx: &Ctx) -> Option<i32> {
-    (!ctx.unloading).then(|| {
-        ctx.config("ObdKeepConnectionOpen")
-            .map_or(0, |v| string_to_value(v).0 as i32)
-    })
 }

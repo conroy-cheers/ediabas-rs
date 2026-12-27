@@ -1,7 +1,7 @@
 //! The results of a job and their conversion to Rust types.
 
 use crate::dotnet::upper;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::format::{ResultData, ResultType, Value};
 use indexmap::IndexMap;
 use std::fmt;
@@ -136,9 +136,3 @@ impl fmt::Display for ResultError {
 }
 
 impl std::error::Error for ResultError {}
-
-impl From<ResultError> for Error {
-    fn from(e: ResultError) -> Self {
-        Error::msg(e.to_string())
-    }
-}

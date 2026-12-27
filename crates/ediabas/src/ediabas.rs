@@ -3,16 +3,15 @@
 use crate::ctx::{hex_list, Ctx, LogLevel, VariantInfo};
 use crate::dotnet::{cp1252_decode, cp1252_encode, eq_ignore_case, lower, upper, FloatCast};
 use crate::env::Environment;
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, ErrorCode, Fault, FileError, Location, ProgramError, Result};
 use crate::format::{string_to_value, ResultData, ResultType, Value};
-use crate::iface::{EdInterface, Simulation};
+use crate::iface::{self, EdInterface, Failure, Session};
 use crate::ini::IniFile;
 use crate::job::{Args, Ecu, Request};
 use crate::names::{self, combine, file_stem, FileNames, GRP_EXT, PRG_EXT};
-use crate::program::{
-    self, JobInfo, Jobs, Loaded, Program, TableSet, JOB_EXIT, JOB_IDENT, JOB_INIT,
-};
+use crate::program::{self, JobInfo, Loaded, Program, TableSet, JOB_EXIT, JOB_IDENT, JOB_INIT};
 use crate::results::{ResultSet, Results};
+use crate::traps::Traps;
 use crate::vjobs;
 use crate::vm::Machine;
 use std::path::Path;
@@ -176,6 +175,7 @@ type AbortFn = Box<dyn FnMut() -> bool + Send>;
 /// [`load`](Self::load) selects the SGBD of a control unit, whose jobs can then be run.
 pub struct Ediabas {
     pub(crate) ctx: Ctx,
+    pub(crate) traps: Traps,
     pub(crate) iface: Option<Box<dyn EdInterface>>,
     pub(crate) vm: Machine,
     pub(crate) job: Run,
@@ -225,8 +225,10 @@ fn read_xml_settings(text: &str) -> Option<Vec<(String, String)>> {
 impl Ediabas {
     /// `config` is either a list `key=value;key=value` or `@` and the path of a configuration file.
     pub fn new(env: &Environment, config: Option<&str>) -> Self {
+        let ctx = Ctx::new(env);
         let mut e = Ediabas {
-            ctx: Ctx::new(env),
+            traps: Traps::new(ctx.trace()),
+            ctx,
             iface: None,
             vm: Machine::new(),
             job: Run::default(),
@@ -268,13 +270,13 @@ impl Ediabas {
             ("TaskPriority", "0"),
             ("EdicApiHandle", "0"),
         ] {
-            let _ = self.ctx.set_config(k, Some(v));
+            self.ctx.set_config(k, Some(v));
         }
         let dir = std::env::current_exe()
             .ok()
             .and_then(|p| Some(p.parent()?.to_str()?.to_string()))
             .unwrap_or_default();
-        let _ = self.ctx.set_config("EcuPath", Some(&dir));
+        self.ctx.set_config("EcuPath", Some(&dir));
         let config = config.unwrap_or("");
         let file = config.strip_prefix('@');
         let config_file = file.map_or_else(|| combine(&dir, "EdiabasLib.config"), String::from);
@@ -289,14 +291,13 @@ impl Ediabas {
                 .ok()
                 .and_then(|t| read_xml_settings(t.trim_start_matches('\u{FEFF}')))
             {
-                let _ = self
-                    .ctx
+                self.ctx
                     .set_config("EdiabasIniPath", Some(names::dir_name(&config_file)));
                 for (k, v) in list {
                     log.push(format!(
                         "ReadAllSettingsProperties: Property={k}, Value={v}"
                     ));
-                    let _ = self.ctx.set_config(&k, Some(&v));
+                    self.ctx.set_config(&k, Some(&v));
                 }
             }
         }
@@ -307,7 +308,7 @@ impl Ediabas {
         if file.is_none() {
             for word in config.split(';') {
                 if let Some((k, v)) = word.split_once('=') {
-                    let _ = self.ctx.set_config(k, Some(v));
+                    self.ctx.set_config(k, Some(v));
                 }
             }
         }
@@ -340,7 +341,7 @@ impl Ediabas {
             let v = ini.get("Configuration", p).unwrap_or("");
             if !v.is_empty() {
                 log.push(format!("SetConfigPropertyFromIni: Property={p}, Value={v}"));
-                let _ = self.ctx.set_config(p, Some(v));
+                self.ctx.set_config(p, Some(v));
             }
         }
     }
@@ -348,14 +349,48 @@ impl Ediabas {
     // ---- settings ------------------------------------------------------------------------------
 
     /// `EdInterfaceClass` setter
-    pub fn set_interface(&mut self, mut iface: Box<dyn EdInterface>) -> Result<()> {
-        iface.configure(&mut self.ctx);
+    pub fn set_interface(&mut self, mut iface: Box<dyn EdInterface>) {
+        let session = Session::new(self.ctx.trace(), self.ctx.env.clone());
+        iface.configure(&self.ctx, session);
         self.ctx
-            .set_config("Interface", Some(&iface.interface_name()))?;
+            .set_config("Interface", Some(&iface.interface_name()));
         self.ctx
-            .set_config("IfhVersion", Some(iface.interface_ver_name()))?;
+            .set_config("IfhVersion", Some(iface.interface_ver_name()));
         self.iface = Some(iface);
-        Ok(())
+        self.ctx.live_changed = true;
+    }
+
+    /// The interface after it has been told about changed settings
+    pub(crate) fn iface(&mut self) -> Option<&mut (dyn EdInterface + 'static)> {
+        let i = self.iface.as_deref_mut()?;
+        let live = self.ctx.live_changed.then(|| self.ctx.live());
+        i.session().update(self.traps.mask, live);
+        Some(i)
+    }
+
+    /// Calls a function of the interface and raises its error.  If the program handles that itself,
+    /// it is returned as inner error.
+    pub(crate) fn call<T>(
+        &mut self,
+        f: impl FnOnce(&mut (dyn EdInterface + 'static)) -> iface::Result<T>,
+    ) -> Result<Result<T, ErrorCode>, Fault> {
+        let i = self.iface().ok_or(ProgramError::NoInterface)?;
+        let r = f(i);
+        if let Err(Failure::Code(e)) = r {
+            i.session().log_once(e);
+        }
+        for e in i.session().take_noted() {
+            // only for the trap bit and the callback, the interface has gone on already
+            let _ = self.traps.apply(e);
+        }
+        match r {
+            Ok(v) => Ok(Ok(v)),
+            Err(Failure::Code(e)) => {
+                self.traps.apply(e)?;
+                Ok(Err(e))
+            }
+            Err(Failure::Malformed) => Err(ProgramError::Malformed.into()),
+        }
     }
 
     pub fn interface_mut(&mut self) -> Option<&mut (dyn EdInterface + 'static)> {
@@ -370,18 +405,18 @@ impl Ediabas {
         self.ctx.config(name)
     }
 
-    pub fn set_config(&mut self, name: &str, value: Option<&str>) -> Result<()> {
-        self.ctx.set_config(name, value)
+    pub fn set_config(&mut self, name: &str, value: Option<&str>) {
+        self.ctx.set_config(name, value);
     }
 
-    /// Configuration, error state and trace file.
+    /// Configuration and trace file.
     pub fn ctx(&mut self) -> &mut Ctx {
         &mut self.ctx
     }
 
     /// Called for every error that is raised by a job
     pub fn on_error(&mut self, f: impl FnMut(ErrorCode) + Send + 'static) {
-        self.ctx.error_raised = Some(Box::new(f));
+        self.traps.on_error = Some(Box::new(f));
     }
 
     /// Called with the percentage (-1 if unknown) and the text of a job that reports its progress
@@ -460,7 +495,7 @@ impl Ediabas {
 
     /// The error raised last; it is reset at the start of a job.
     pub fn last_error(&self) -> ErrorCode {
-        self.ctx.error_last
+        self.traps.last_error
     }
 
     /// The selected group file, empty if the SGBD was selected directly
@@ -479,6 +514,7 @@ impl Ediabas {
     fn set_sgbd_file_name(&mut self, name: String) {
         if !eq_ignore_case(&self.ctx.sgbd_name, &name) {
             self.ctx.close_sgbd = true;
+            self.ctx.live_changed = true;
             self.ctx.sgbd_name = name;
         }
     }
@@ -500,7 +536,7 @@ impl Ediabas {
     }
 
     /// `SetTableFs`; the file stays selected even if its tables cannot be read
-    pub(crate) fn set_table_file(&mut self, file: &Arc<Program>) -> Result<()> {
+    pub(crate) fn set_table_file(&mut self, file: &Arc<Program>) -> Result<(), FileError> {
         self.job.table_file = TableFile::Other(None);
         self.job.table_file = TableFile::Other(Some(TableSet::read(file)?));
         Ok(())
@@ -546,13 +582,17 @@ impl Ediabas {
             let loaded = self.read_sgbd()?;
             self.loaded = Some(loaded);
             if self.ctx.simulation {
-                if let Some(i) = &mut self.iface {
-                    let name = self.ctx.sgbd_name.clone();
-                    i.sim_mut().load_sgbd(&mut self.ctx, &name);
+                let error = self.iface().and_then(|i| {
+                    let live = i.session().live.clone();
+                    i.sim_mut().load_sgbd(live.simulation(), &live.sgbd_name)
+                });
+                if let Some(e) = error {
+                    // the job starts nevertheless
+                    let _ = self.traps.report(e);
                 }
             }
         }
-        self.loaded.as_mut().ok_or_else(Error::null_ref)
+        self.loaded.as_mut().ok_or(Error::NotInitialized)
     }
 
     fn read_sgbd(&mut self) -> Result<Loaded> {
@@ -561,29 +601,20 @@ impl Ediabas {
             self.ctx.log(LogLevel::Error, || {
                 format!("OpenSgbdFs file not found: {path}")
             });
-            return Err(Error::arg(
-                "OpenSgbdFs",
-                "ExecuteJobPrivate: Open SGBD failed",
-            ));
+            return Err(Error::file(path, FileError::NotFound));
         };
-        let uses = program::read_uses(&f)?;
-        let version = program::read_version(&f)?;
-        let mut jobs = program::read_jobs(&f, None)?;
-        for u in uses {
-            let path = combine(&self.ctx.ecu_path, &(lower(&u) + PRG_EXT));
-            match Program::open(&path, &self.file_names) {
-                Some(b) => match program::read_jobs(&b, Some(&u)) {
-                    Ok(list) => jobs.extend(list),
-                    Err(e) => self
-                        .ctx
-                        .log(LogLevel::Error, || format!("ReadAllJobs exception: {e}")),
-                },
-                None => self.ctx.log(LogLevel::Error, || {
-                    format!("ReadAllJobs file not found: {path}")
-                }),
-            }
-        }
-        Loaded::new(f, version, Jobs::new(jobs))
+        let base = |name: &str| {
+            let path = combine(&self.ctx.ecu_path, &(lower(name) + PRG_EXT));
+            let jobs = match Program::open(&path, &self.file_names) {
+                Some(b) => program::read_jobs(&b, Some(name)).map_err(|e| e.to_string()),
+                None => Err(format!("file not found: {path}")),
+            };
+            jobs.unwrap_or_else(|e| {
+                self.ctx.log(LogLevel::Error, || format!("ReadAllJobs {e}"));
+                Vec::new()
+            })
+        };
+        Loaded::read(f, base).map_err(|e| Error::file(path.clone(), e))
     }
 
     /// `CloseSgbdFs`: runs ENDE if the SGBD has been initialized
@@ -620,10 +651,10 @@ impl Ediabas {
             self.ctx.log(LogLevel::Error, || {
                 format!("GetFileType file not found: '{file}'")
             });
-            return Err(Error::arg(file, "GetFileType: File not found"));
+            return Err(Error::file(file, FileError::NotFound));
         };
         let r = Program::open(&path, &self.file_names)
-            .ok_or_else(|| Error::msg("open"))
+            .ok_or(FileError::Unreadable)
             .and_then(|f| program::file_type(&f));
         r.map_err(|e| {
             self.ctx
@@ -631,7 +662,7 @@ impl Ediabas {
             self.ctx.log(LogLevel::Error, || {
                 format!("GetFileType file not found: '{file}'->'{path}'")
             });
-            Error::arg(file, "GetFileType: Unable to read file")
+            Error::file(path, e)
         })
     }
 
@@ -640,6 +671,9 @@ impl Ediabas {
         self.ctx
             .log(LogLevel::Info, || format!("ResolveSgbdFile: '{file}'"));
         let stem = lower(file_stem(file));
+        if std::mem::take(&mut self.traps.occurred) {
+            self.ctx.resolve_last.clear();
+        }
         if self.ctx.resolve_last != stem {
             if let Err(e) = self.resolve(file, &stem) {
                 self.ctx
@@ -656,6 +690,7 @@ impl Ediabas {
             format!("ResolveSgbdFile resolved: '{name}'")
         });
         self.ctx.resolve_last = stem;
+        self.traps.occurred = false;
         Ok(())
     }
 
@@ -677,10 +712,7 @@ impl Ediabas {
                     self.ctx.log(LogLevel::Error, || {
                         "ResolveSgbdFile: No variant found".into()
                     });
-                    return Err(Error::arg(
-                        "variantName",
-                        "ResolveSgbdFile: No variant found",
-                    ));
+                    return Err(Error::NoVariant { group: stem.into() });
                 }
                 // the original remembers the file name instead of the family
                 let info = VariantInfo {
@@ -709,7 +741,7 @@ impl Ediabas {
 
     /// A result of the standard job that has just been executed
     fn std_result(&self, name: &str) -> Result<Option<&Value>> {
-        let sets = self.published.as_ref().ok_or_else(Error::null_ref)?;
+        let sets = self.published.as_ref().ok_or(Error::NotInitialized)?;
         Ok(sets
             .as_slice()
             .get(1)
@@ -736,7 +768,7 @@ impl Ediabas {
             e.ctx
                 .log(LogLevel::Error, || "executeInitJob failed".into());
             e.close_sgbd()?;
-            e.ctx.set_error(ErrorCode::sys(10))
+            Ok(e.traps.report(ErrorCode::sys(10))?)
         })
     }
 
@@ -747,14 +779,14 @@ impl Ediabas {
             return Ok(());
         }
         let r = self.as_std_job(|e| {
-            e.ctx.job_std_exit = true;
+            e.traps.exit_job = true;
             e.run_job(JOB_EXIT, false).map_err(|x| {
                 e.ctx
                     .log(LogLevel::Error, || format!("ExecuteExitJob Exception: {x}"));
-                x.context("ExecuteExitJob")
+                x
             })
         });
-        self.ctx.job_std_exit = false;
+        self.traps.exit_job = false;
         r
     }
 
@@ -765,7 +797,7 @@ impl Ediabas {
                 e.ctx.log(LogLevel::Error, || {
                     format!("executeIdentJob Exception: {x}")
                 });
-                x.context("executeIdentJob")
+                x
             })?;
             let text = |k: &str| {
                 Ok::<_, Error>(match e.std_result(k)? {
@@ -806,12 +838,12 @@ impl Ediabas {
             format!("Version BIP={bip:08X}, EDIABAS={bip:08X}")
         });
         if bip > BIP_VERSION {
-            return self.ctx.set_error(ErrorCode::bip(9));
+            return Ok(self.traps.report(ErrorCode::bip(9))?);
         }
         match job {
             None => match vjobs::find(name) {
                 Some(v) => self.run_vjob(v)?,
-                None => return self.ctx.set_error(ErrorCode::sys(8)),
+                None => return Ok(self.traps.report(ErrorCode::sys(8))?),
             },
             Some(job) => match &job.base {
                 Some(base) => self.run_inherited(base, &job, recursive)?,
@@ -826,7 +858,7 @@ impl Ediabas {
     fn run_inherited(&mut self, base: &str, job: &JobInfo, recursive: bool) -> Result<()> {
         let path = combine(&self.ctx.ecu_path, &(lower(base) + PRG_EXT));
         let r = match Program::open(&path, &self.file_names) {
-            None => Err(Error::msg("open")),
+            None => Err(Error::file(path.clone(), FileError::BaseNotFound)),
             Some(f) => {
                 self.base = Some(f.clone());
                 self.interpret(&f, job, recursive).map_err(|e| {
@@ -839,19 +871,12 @@ impl Ediabas {
         };
         self.close_table_file();
         self.base = None;
-        r.map_err(|e| {
+        if r.is_err() {
             self.ctx.log(LogLevel::Error, || {
                 format!("ExecuteJobPrivate file not found: {path}")
             });
-            if e.is_ediabas() {
-                e
-            } else {
-                Error::arg(
-                    "fileName",
-                    format_args!("ExecuteJobPrivate: SGBD not found: {path}"),
-                )
-            }
-        })
+        }
+        r
     }
 
     fn initialized(&self) -> bool {
@@ -863,43 +888,49 @@ impl Ediabas {
         if !self.initialized() && !recursive {
             self.init_job()?;
         }
-        if let Some(i) = &mut self.iface {
-            i.transmit_cancel(&mut self.ctx, false);
-        }
+        self.cancel_transmission(false);
         self.published = None;
         self.job = Run::default();
         let stem = file_stem(&self.ctx.sgbd_name).to_string();
-        self.ctx.set_config("BipEcuFile", Some(&stem))?;
-        self.ctx.trap_bit = -1;
-        self.ctx.trap_mask = 0;
-        self.ctx.error_last = ErrorCode::NONE;
+        self.ctx.set_config("BipEcuFile", Some(&stem));
+        self.traps.reset();
         self.vm.start(job.offset, job.array_size);
 
-        let r = self.interpret_loop(program, job).map_err(|e| {
+        let r = self.interpret_loop(program, job);
+        if let Err(e) = &r {
             self.ctx
                 .log(LogLevel::Error, || format!("executeJob Exception: {e}"));
-            e.context("executeJob")
-        });
+        }
         self.close_table_file();
         self.job.files = Default::default();
         self.publish_results(&job.name, job.base.as_deref());
         r
     }
 
+    fn cancel_transmission(&mut self, cancel: bool) {
+        if let Some(i) = self.iface() {
+            i.transmit_cancel(cancel);
+        }
+    }
+
     fn interpret_loop(&mut self, program: &Program, job: &JobInfo) -> Result<()> {
         if job.base.is_none() && self.loaded.as_ref().is_none_or(|l| l.closed) {
             // INITIALISIERUNG failed with an error that it had masked itself
-            return Err(Error::null_ref());
+            return Err(Error::NotInitialized);
         }
         while !self.job.end {
-            let step = self.vm.decode(program)?;
+            let address = self.vm.pc;
+            let at = || Location {
+                job: job.name.clone(),
+                base: job.base.clone(),
+                address,
+            };
+            let step = self.vm.decode(program).map_err(|e| e.at(at))?;
             if self.abort_fn.as_mut().is_some_and(|f| f()) {
-                if let Some(i) = &mut self.iface {
-                    i.transmit_cancel(&mut self.ctx, true);
-                }
-                return Err(Error::msg("executeJob aborted"));
+                self.cancel_transmission(true);
+                return Err(Error::Aborted);
             }
-            self.step(step)?;
+            self.step(step).map_err(|e| e.at(at))?;
         }
         if !self.job.results.is_empty() {
             self.job.sets.push(std::mem::take(&mut self.job.results));
@@ -913,11 +944,15 @@ impl Ediabas {
         let mut sets = vec![system];
         sets.append(&mut self.job.sets);
         self.published = Some(Results::new(sets));
-        let _ = self.ctx.set_config("BipEcuFile", None);
+        self.ctx.set_config("BipEcuFile", None);
     }
 
     /// `CreateSystemResultDict`
-    fn system_results(&self, job: &str, base: Option<&str>, count: usize) -> ResultSet {
+    fn system_results(&mut self, job: &str, base: Option<&str>, count: usize) -> ResultSet {
+        let sim = self.iface().and_then(|i| {
+            let active = i.session().live.simulation().is_some();
+            active.then(|| i.sim().status())
+        });
         let stem = file_stem(&self.ctx.sgbd_name);
         let mut set = ResultSet::new();
         let mut add = |r: ResultData| {
@@ -936,11 +971,6 @@ impl Ediabas {
             != 0
         {
             add(ResultData::str("JOBSTATUS", self.job.status.clone()));
-            let sim = self
-                .iface
-                .as_ref()
-                .filter(|_| Simulation::active(&self.ctx))
-                .map(|i| i.sim().status());
             let none = [
                 "UBATTCURRENT",
                 "UBATTHISTORY",
@@ -966,17 +996,17 @@ impl Ediabas {
         self.job.sets.clear();
         self.published = None;
         let stem = file_stem(&self.ctx.sgbd_name).to_string();
-        self.ctx.set_config("BipEcuFile", Some(&stem))?;
+        self.ctx.set_config("BipEcuFile", Some(&stem));
         let arg = self.inputs.active().strings.first();
         let r = match &mut self.loaded {
-            Some(l) => vjobs::run(l, name, arg.map(String::as_str), &mut self.job.sets),
-            None => Err(Error::null_ref()),
+            Some(l) => vjobs::run(l, name, arg.map(String::as_str), &mut self.job.sets)
+                .map_err(|e| Error::file(self.ctx.sgbd_name.clone(), e)),
+            None => Err(Error::NotInitialized),
         };
-        let r = r.map_err(|e| {
+        if let Err(e) = &r {
             self.ctx
                 .log(LogLevel::Error, || format!("executeVJob Exception: {e}"));
-            e.context("executeVJob")
-        });
+        }
         self.publish_results(name, None);
         r
     }
@@ -987,8 +1017,8 @@ impl Drop for Ediabas {
     fn drop(&mut self) {
         self.abort_fn = None;
         let _ = self.close_sgbd();
-        if let Some(mut i) = self.iface.take() {
-            let _ = i.disconnect(&mut self.ctx);
+        if self.iface.is_some() {
+            let _ = self.call(|i| i.disconnect());
         }
         self.ctx.close_log();
     }

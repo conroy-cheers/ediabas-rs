@@ -1,14 +1,16 @@
 //! Registers, operands and operand access of the BEST/1 machine.
 
-use crate::ctx::Ctx;
 use crate::dotnet::{cp1252_decode, cp1252_encode, format_f64};
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{ErrorCode, Fault, FileError, ProgramError};
 use crate::program::Program;
+use crate::traps::Traps;
 use ediabas_kernel::{value_mask, BadLength, Flags, IntReg};
 
-impl From<BadLength> for Error {
+type Result<T> = std::result::Result<T, Fault>;
+
+impl From<BadLength> for Fault {
     fn from(_: BadLength) -> Self {
-        Error::arg("length", "Flags.UpdateFlags: Invalid length")
+        ProgramError::OperandLength.into()
     }
 }
 
@@ -32,7 +34,7 @@ impl Reg {
             0x80..=0x8F => Reg::Int(IntReg::Ab(code - 0x80 + 16)),
             0x90..=0x97 => Reg::Int(IntReg::I(code - 0x90 + 8)),
             0x98..=0x9B => Reg::Int(IntReg::L(code - 0x98 + 4)),
-            _ => return Err(Error::arg("opcode", "GetRegister: Opcode out of range")),
+            _ => return Err(ProgramError::InvalidRegister(code).into()),
         })
     }
 
@@ -179,15 +181,11 @@ impl Machine {
 impl Operand {
     /// `GetOpArg`: decodes an operand and advances `pc`
     pub fn decode(file: &Program, pc: &mut usize, mode: u8) -> Result<Operand> {
-        Self::decode_inner(file, pc, MODES[(mode & 15) as usize])
-            .map_err(|e| Error::wrap("opAddrMode", e))
-    }
-
-    fn decode_inner(file: &Program, pc: &mut usize, mode: Mode) -> Result<Operand> {
+        let mode = MODES[(mode & 15) as usize];
         let mut take = |n: usize| {
             let b = file.read(*pc, n)?;
             *pc += n;
-            Ok::<_, Error>(b)
+            Ok::<_, Fault>(b)
         };
         let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u32;
         let reg = |c: u8| Reg::decode(c);
@@ -209,7 +207,8 @@ impl Operand {
             }
             Mode::ImmStr => {
                 let n = u16_at(&take(2)?, 0) as u16 as i16;
-                op.d1 = Head::Bytes(take(usize::try_from(n).map_err(|_| Error::overflow())?)?);
+                let n = usize::try_from(n).map_err(|_| FileError::InvalidCount)?;
+                op.d1 = Head::Bytes(take(n)?);
             }
             Mode::IdxImm => {
                 let b = take(3)?;
@@ -266,18 +265,18 @@ impl Operand {
     /// `OpData1.GetType() == typeof(Register)`; a missing operand throws
     pub fn is_reg(&self) -> Result<bool> {
         match self.d1 {
-            Head::None => Err(Error::null_ref()),
+            Head::None => Err(ProgramError::MissingOperand.into()),
             Head::Reg(_) => Ok(true),
             _ => Ok(false),
         }
     }
 
     /// Register of the operand, or the "Invalid type" exception of the opcode.
-    pub fn reg(&self, op: &str) -> Result<Reg> {
+    pub fn reg(&self) -> Result<Reg> {
         match self.d1 {
             Head::Reg(r) => Ok(r),
-            Head::None => Err(Error::null_ref()),
-            _ => Err(Error::arg("arg0", format_args!("{op}: Invalid type"))),
+            Head::None => Err(ProgramError::MissingOperand.into()),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 }
@@ -287,10 +286,8 @@ impl Part {
     pub fn cast(self) -> Result<u32> {
         match self {
             Part::Imm(v) => Ok(v),
-            Part::Reg(_) => Err(Error::msg(
-                "Unable to cast object of type 'Register' to type 'System.UInt32'.",
-            )),
-            Part::None => Err(Error::null_ref()),
+            Part::Reg(_) => Err(ProgramError::OperandType.into()),
+            Part::None => Err(ProgramError::MissingOperand.into()),
         }
     }
 }
@@ -332,10 +329,7 @@ impl Regs {
     pub fn int(&self, r: Reg) -> Result<u32> {
         match r {
             Reg::Int(i) => Ok(i.read(&self.bytes)),
-            _ => Err(Error::arg(
-                "type",
-                "Register.GetValueData: Invalid data type",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
@@ -343,17 +337,14 @@ impl Regs {
         match p {
             Part::Imm(v) => Ok(v),
             Part::Reg(r) => self.int(r),
-            Part::None => Err(Error::null_ref()),
+            Part::None => Err(ProgramError::MissingOperand.into()),
         }
     }
 
     fn string(&self, r: Reg) -> Result<&StrReg> {
         match r {
             Reg::S(i) => Ok(&self.strings[i as usize]),
-            _ => Err(Error::arg(
-                "type",
-                "Register.GetArrayData: Invalid data type",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
@@ -364,31 +355,25 @@ impl Regs {
         s.buf
             .get(..s.len)
             .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::msg("Source array was not long enough."))
+            .ok_or(ProgramError::OutOfRange.into())
     }
 
     /// `Register.GetArrayData(true)`
     pub fn buffer(&mut self, r: Reg) -> Result<&mut Vec<u8>> {
         match r {
             Reg::S(i) => Ok(&mut self.strings[i as usize].buf),
-            _ => Err(Error::arg(
-                "type",
-                "Register.GetArrayData: Invalid data type",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
     /// `StringData.SetData`
-    pub fn set_array(&mut self, ctx: &mut Ctx, r: Reg, v: &[u8]) -> Result<()> {
+    pub fn set_array(&mut self, traps: &mut Traps, r: Reg, v: &[u8]) -> Result<()> {
         let Reg::S(i) = r else {
-            return Err(Error::arg(
-                "type",
-                "Register.SetArrayData: Invalid data type",
-            ));
+            return Err(ProgramError::OperandType.into());
         };
         let s = &mut self.strings[i as usize];
         if v.len() > s.buf.len() {
-            return ctx.set_error(BIP_0001);
+            return Ok(traps.report(BIP_0001)?);
         }
         s.buf[..v.len()].copy_from_slice(v);
         s.len = v.len();
@@ -396,17 +381,14 @@ impl Regs {
     }
 
     /// `Operand.GetRawData`
-    pub fn raw(&self, ctx: &mut Ctx, op: &Operand) -> Result<Raw> {
-        let reg = |name: &str| match op.d1 {
+    pub fn raw(&self, traps: &mut Traps, op: &Operand) -> Result<Raw> {
+        let reg = match op.d1 {
             Head::Reg(r) => Ok(r),
-            _ => Err(Error::arg(
-                "opData1",
-                format_args!("Operand.GetRawData {name}: Invalid data type"),
-            )),
+            _ => Err(ProgramError::OperandType),
         };
         match op.mode {
             Mode::RegS | Mode::RegAb | Mode::RegI | Mode::RegL => {
-                let r = reg("RegX")?;
+                let r = reg?;
                 Ok(match r {
                     Reg::Int(i) => Raw::Val(i.read(&self.bytes)),
                     Reg::F(i) => Raw::Float(self.floats[i as usize]),
@@ -416,16 +398,16 @@ impl Regs {
             Mode::Imm8 | Mode::Imm16 | Mode::Imm32 | Mode::ImmStr => Ok(match &op.d1 {
                 Head::Imm(v) => Raw::Val(*v),
                 Head::Bytes(b) => Raw::Bytes(b.clone()),
-                _ => return Err(Error::null_ref()),
+                _ => return Err(ProgramError::MissingOperand.into()),
             }),
             Mode::IdxImm | Mode::IdxReg | Mode::IdxRegImm => {
-                let data = &self.string(reg("IdxX")?)?.buf;
+                let data = &self.string(reg?)?.buf;
                 let mut index = self.part(op.d2)?;
                 if op.mode == Mode::IdxRegImm {
                     index = index.wrapping_add(self.part(op.d3)?);
                 }
                 if index as u64 + 1 > self.max() as u64 {
-                    ctx.set_error(BIP_0001)?;
+                    traps.report(BIP_0001)?;
                     return Ok(Raw::Bytes(Vec::new()));
                 }
                 Ok(Raw::Bytes(
@@ -433,11 +415,11 @@ impl Regs {
                 ))
             }
             Mode::IdxImmLenImm | Mode::IdxImmLenReg | Mode::IdxRegLenImm | Mode::IdxRegLenReg => {
-                let data = &self.string(reg("IdxXLenX")?)?.buf;
+                let data = &self.string(reg?)?.buf;
                 let index = self.part(op.d2)? as u64;
                 let len = self.part(op.d3)? as u64;
                 if index + len > self.max() as u64 {
-                    ctx.set_error(BIP_0001)?;
+                    traps.report(BIP_0001)?;
                     return Ok(Raw::Bytes(Vec::new()));
                 }
                 let end = (index + len).min(data.len() as u64);
@@ -447,45 +429,35 @@ impl Regs {
                         .to_vec(),
                 ))
             }
-            Mode::None => Err(Error::arg(
-                "opAddrMode",
-                "Operand.GetRawData: Invalid address mode",
-            )),
+            Mode::None => Err(ProgramError::OperandType.into()),
         }
     }
 
     /// `Operand.GetDataLen(write)`
-    pub fn data_len(&self, ctx: &mut Ctx, op: &Operand, write: bool) -> Result<u32> {
+    pub fn data_len(&self, traps: &mut Traps, op: &Operand, write: bool) -> Result<u32> {
         Ok(match op.mode {
             Mode::None => 0,
             Mode::RegAb | Mode::Imm8 => 1,
             Mode::RegI | Mode::Imm16 => 2,
             Mode::RegL | Mode::Imm32 => 4,
             Mode::IdxImm | Mode::IdxReg | Mode::IdxRegImm if write => 1,
-            _ => self.bytes(ctx, op)?.len() as u32,
+            _ => self.bytes(traps, op)?.len() as u32,
         })
     }
 
     /// `Operand.GetValueData(len)`; `None` is the overload without a length
-    pub fn value(&self, ctx: &mut Ctx, op: &Operand, len: Option<u32>) -> Result<u32> {
-        match self.raw(ctx, op)? {
+    pub fn value(&self, traps: &mut Traps, op: &Operand, len: Option<u32>) -> Result<u32> {
+        match self.raw(traps, op)? {
             Raw::Val(v) => {
-                let n = self.data_len(ctx, op, false)?;
-                let m = value_mask(n)
-                    .map_err(|_| Error::arg("dataLen", "Operand.GetValueMask: Invalid length"))?;
+                let n = self.data_len(traps, op, false)?;
+                let m = value_mask(n).map_err(|_| ProgramError::OperandLength)?;
                 Ok(v & m)
             }
-            Raw::Float(_) => Err(Error::arg(
-                "rawData",
-                "Operand.GetValueData: Invalid data type",
-            )),
+            Raw::Float(_) => Err(ProgramError::OperandType.into()),
             Raw::Bytes(b) => {
                 let n = len.unwrap_or(0) as usize;
                 if n == 0 {
-                    return Err(Error::arg(
-                        "dataLen",
-                        "Operand.GetValueData: Invalid data length",
-                    ));
+                    return Err(ProgramError::OperandLength.into());
                 }
                 // longer operands shift the upper bytes out
                 Ok((0..n.min(4)).fold(0, |v, i| {
@@ -496,45 +468,36 @@ impl Regs {
     }
 
     /// `Operand.GetFloatData`
-    pub fn float(&self, ctx: &mut Ctx, op: &Operand) -> Result<f64> {
-        match self.raw(ctx, op)? {
+    pub fn float(&self, traps: &mut Traps, op: &Operand) -> Result<f64> {
+        match self.raw(traps, op)? {
             Raw::Float(v) => Ok(v),
-            _ => Err(Error::arg(
-                "rawData",
-                "Operand.GetFloatData: Invalid data type",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
     /// `Operand.GetArrayData`
-    pub fn bytes(&self, ctx: &mut Ctx, op: &Operand) -> Result<Vec<u8>> {
-        match self.raw(ctx, op)? {
+    pub fn bytes(&self, traps: &mut Traps, op: &Operand) -> Result<Vec<u8>> {
+        match self.raw(traps, op)? {
             Raw::Bytes(b) => Ok(b),
-            _ => Err(Error::arg(
-                "rawData",
-                "Operand.GetArrayData: Invalid data type",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
     /// `Operand.GetStringData`
-    pub fn text(&self, ctx: &mut Ctx, op: &Operand) -> Result<String> {
-        let b = self.bytes(ctx, op)?;
+    pub fn text(&self, traps: &mut Traps, op: &Operand) -> Result<String> {
+        let b = self.bytes(traps, op)?;
         Ok(cp1252_decode(b.split(|&c| c == 0).next().unwrap_or(&[])))
     }
 
     /// `Operand.SetRawData`
-    pub fn set_raw(&mut self, ctx: &mut Ctx, op: &Operand, data: Raw, len: u32) -> Result<()> {
-        let reg = |name: &str| match op.d1 {
+    pub fn set_raw(&mut self, traps: &mut Traps, op: &Operand, data: Raw, len: u32) -> Result<()> {
+        let reg = match op.d1 {
             Head::Reg(r) => Ok(r),
-            _ => Err(Error::arg(
-                "opData1",
-                format_args!("Operand.SetRawData {name}: Invalid data type"),
-            )),
+            _ => Err(ProgramError::OperandType),
         };
         match op.mode {
-            Mode::RegS | Mode::RegAb | Mode::RegI | Mode::RegL => match (reg("RegX")?, data) {
-                (r @ Reg::S(_), Raw::Bytes(b)) => self.set_array(ctx, r, &b),
+            Mode::RegS | Mode::RegAb | Mode::RegI | Mode::RegL => match (reg?, data) {
+                (r @ Reg::S(_), Raw::Bytes(b)) => self.set_array(traps, r, &b),
                 (Reg::F(i), Raw::Float(v)) => {
                     self.floats[i as usize] = v;
                     Ok(())
@@ -543,20 +506,17 @@ impl Regs {
                     i.write(&mut self.bytes, v);
                     Ok(())
                 }
-                _ => Err(Error::arg("value", "Register.SetRawData: Invalid type")),
+                _ => Err(ProgramError::OperandType.into()),
             },
             Mode::IdxImm | Mode::IdxReg | Mode::IdxRegImm => {
                 let source = match data {
                     Raw::Float(_) => {
-                        return Err(Error::arg(
-                            "data",
-                            "Operand.SetRawData IdxX: Invalid input data type",
-                        ));
+                        return Err(ProgramError::OperandType.into());
                     }
                     Raw::Val(v) => Err(v),
                     Raw::Bytes(b) => Ok(b),
                 };
-                let r = reg("IdxX")?;
+                let r = reg?;
                 let mut dest = self.array(r)?;
                 let mut index = self.part(op.d2)?;
                 if op.mode == Mode::IdxRegImm {
@@ -569,73 +529,51 @@ impl Regs {
                 };
                 let required = index.wrapping_add(source.len() as u32);
                 if required > self.max() {
-                    return ctx.set_error(BIP_0001);
+                    return Ok(traps.report(BIP_0001)?);
                 }
                 if dest.len() < required as usize {
                     dest.resize(required as usize, 0);
                 }
                 if (index as i32) < 0 {
-                    let i = index as i32;
-                    return Err(Error::msg(format!(
-                        "destinationIndex ('{i}') must be greater than or equal to '0'. (Parameter 'destinationIndex')\nActual value was {i}."
-                    )));
+                    return Err(ProgramError::OutOfRange.into());
                 }
                 let at = index as usize;
                 dest.get_mut(at..at + source.len())
-                    .ok_or_else(|| Error::msg("Destination array was not long enough."))?
+                    .ok_or(ProgramError::OutOfRange)?
                     .copy_from_slice(&source);
-                self.set_array(ctx, r, &dest)
+                self.set_array(traps, r, &dest)
             }
-            _ => Err(Error::arg(
-                "opAddrMode",
-                "Operand.SetRawData: Invalid address mode",
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
     /// `Operand.SetRawData((EdValueType)value)`
-    pub fn set_value(&mut self, ctx: &mut Ctx, op: &Operand, v: u32) -> Result<()> {
-        self.set_raw(ctx, op, Raw::Val(v), 1)
+    pub fn set_value(&mut self, traps: &mut Traps, op: &Operand, v: u32) -> Result<()> {
+        self.set_raw(traps, op, Raw::Val(v), 1)
     }
 
     /// `Operand.SetArrayData`
-    pub fn set_bytes(&mut self, ctx: &mut Ctx, op: &Operand, v: Vec<u8>) -> Result<()> {
+    pub fn set_bytes(&mut self, traps: &mut Traps, op: &Operand, v: Vec<u8>) -> Result<()> {
         if !op.is_reg()? {
-            return Err(Error::arg(
-                "opAddrMode",
-                "Operand.SetArrayData: Invalid data type",
-            ));
+            return Err(ProgramError::OperandType.into());
         }
         if op.mode != Mode::RegS {
-            return Err(Error::arg(
-                "opAddrMode",
-                "Operand.SetArrayData: Invalid address mode",
-            ));
+            return Err(ProgramError::OperandType.into());
         }
-        self.set_raw(ctx, op, Raw::Bytes(v), 1)
+        self.set_raw(traps, op, Raw::Bytes(v), 1)
     }
 
     /// `Operand.SetStringData`: adds a terminating zero, except to an empty string
-    pub fn set_text(&mut self, ctx: &mut Ctx, op: &Operand, s: &str) -> Result<()> {
+    pub fn set_text(&mut self, traps: &mut Traps, op: &Operand, s: &str) -> Result<()> {
         let mut b = cp1252_encode(s);
         if b.last().is_some_and(|&c| c != 0) {
             b.push(0);
         }
-        self.set_bytes(ctx, op, b)
+        self.set_bytes(traps, op, b)
     }
 
     /// `GetOpArgText`.  Evaluating operands for the trace can itself raise an error.
-    pub fn op_text(&self, ctx: &mut Ctx, op: &Operand) -> Result<String> {
-        self.op_text_inner(ctx, op).map_err(|e| {
-            if e.is_ediabas() {
-                e
-            } else {
-                Error::wrap("opAddrMode", e)
-            }
-        })
-    }
-
-    fn op_text_inner(&self, ctx: &mut Ctx, op: &Operand) -> Result<String> {
+    pub fn op_text(&self, traps: &mut Traps, op: &Operand) -> Result<String> {
         let n1 = match op.d1 {
             Head::Reg(r) => r.name(),
             _ => String::new(),
@@ -648,18 +586,18 @@ impl Regs {
         let prefix = match op.mode {
             Mode::None => return Ok(String::new()),
             Mode::RegS => {
-                return Ok(match self.raw(ctx, op)? {
+                return Ok(match self.raw(traps, op)? {
                     Raw::Bytes(b) => format!("{n1}: {}", string_text(&b)),
                     Raw::Float(v) => format!("{n1}: {}", format_f64(v)),
                     Raw::Val(_) => String::new(),
                 })
             }
             Mode::RegAb | Mode::RegI | Mode::RegL => {
-                return Ok(format!("{n1}: ${:X}", self.value(ctx, op, None)?))
+                return Ok(format!("{n1}: ${:X}", self.value(traps, op, None)?))
             }
-            Mode::Imm8 => return Ok(format!("#${:X}.B", self.value(ctx, op, None)?)),
-            Mode::Imm16 => return Ok(format!("#${:X}.I", self.value(ctx, op, None)?)),
-            Mode::Imm32 => return Ok(format!("#${:X}.L", self.value(ctx, op, None)?)),
+            Mode::Imm8 => return Ok(format!("#${:X}.B", self.value(traps, op, None)?)),
+            Mode::Imm16 => return Ok(format!("#${:X}.I", self.value(traps, op, None)?)),
+            Mode::Imm32 => return Ok(format!("#${:X}.L", self.value(traps, op, None)?)),
             Mode::ImmStr => "#".to_string(),
             Mode::IdxImm => format!("{n1}[#${:X}]: ", self.part(op.d2)?),
             Mode::IdxReg => format!("{n1}[{n2}: ${:X}]: ", self.part(op.d2)?),
@@ -687,7 +625,7 @@ impl Regs {
                 self.part(op.d3)?
             ),
         };
-        Ok(prefix + &string_text(&self.bytes(ctx, op)?))
+        Ok(prefix + &string_text(&self.bytes(traps, op)?))
     }
 }
 

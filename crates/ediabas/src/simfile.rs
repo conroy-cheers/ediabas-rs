@@ -1,7 +1,7 @@
 //! `EdSimFile.cs`: recorded ECU answers (`.sim` files).
 
 use crate::dotnet::{ends_with_ignore_case, is_white, upper};
-use crate::error::{Error, Result};
+use crate::iface::{Failure, Result};
 use crate::ini::IniFile;
 
 pub const DEFAULT_VOLTAGE: i32 = 12000;
@@ -225,10 +225,10 @@ fn convert(
         if let Some(op) = item.op {
             let operand = match (item.op_index, item.source) {
                 (Some(idx), Some(Source::Request)) => match request {
-                    Some(r) if r.len() as u64 >= idx as u64 => Some(*r.get(idx as usize).ok_or_else(|| {
+                    Some(r) if r.len() as u64 >= idx as u64 => {
                         // upstream checks `Count < index`, so index == Count throws
-                        Error::arg("index", "Index was out of range. Must be non-negative and less than the size of the collection.")
-                    })?),
+                        Some(*r.get(idx as usize).ok_or(Failure::Malformed)?)
+                    }
                     _ => return Ok(None),
                 },
                 (Some(idx), Some(Source::EcuAddr)) => match (addr.ecu, idx) {
@@ -237,11 +237,21 @@ fn convert(
                     _ => return Ok(None),
                 },
                 (Some(idx), Some(Source::Checksum)) => {
-                    let n = if idx > 0 { (idx as usize).min(out.len()) } else { out.len() };
+                    let n = if idx > 0 {
+                        (idx as usize).min(out.len())
+                    } else {
+                        out.len()
+                    };
                     if !matches!(op, Op::Xor | Op::Plus) {
                         return Ok(None);
                     }
-                    v = out[..n].iter().fold(v, |s, &b| if op == Op::Xor { s ^ b } else { s.wrapping_add(b) });
+                    v = out[..n].iter().fold(v, |s, &b| {
+                        if op == Op::Xor {
+                            s ^ b
+                        } else {
+                            s.wrapping_add(b)
+                        }
+                    });
                     None
                 }
                 _ => match item.op_value {

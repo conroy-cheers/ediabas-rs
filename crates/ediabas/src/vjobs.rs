@@ -1,11 +1,13 @@
 //! Virtual jobs: information about the SGBD in the form of job results (`ExecuteVJob`).
 
 use crate::dotnet::{char_upper, eq_ignore_case, upper};
-use crate::error::{Error, Result};
+use crate::error::FileError;
 use crate::format::{ResultData, ResultType};
 use crate::program::Loaded;
 use crate::results::ResultSet;
 use std::collections::HashSet;
+
+type Result<T> = std::result::Result<T, FileError>;
 
 const NAMES: [&str; 7] = [
     "_JOBS",
@@ -37,9 +39,7 @@ pub(crate) fn run(
                 if j.base.is_none() || (all && !seen.contains(&key)) {
                     out.push(single(ResultData::str("JOBNAME", j.name.clone())));
                     if !seen.insert(key.clone()) {
-                        let m =
-                            format!("An item with the same key has already been added. Key: {key}");
-                        return Err(Error::msg(m));
+                        return Err(FileError::DuplicateName);
                     }
                 }
             }

@@ -1,7 +1,7 @@
 //! Value parsing helpers and `FormatResult`.
 
 use crate::dotnet::*;
-use crate::error::{Error, Result};
+use crate::error::ProgramError;
 use std::fmt;
 
 /// `EdiabasNet.ResultType`
@@ -106,17 +106,12 @@ pub fn hex_to_bytes(s: &str) -> Vec<u8> {
 }
 
 /// `RoundToSignificantDigits`
-pub fn round_significant(value: f64, digits: u32) -> Result<f64> {
+pub fn round_significant(value: f64, digits: u32) -> Result<f64, ProgramError> {
     if value == 0.0 {
         return Ok(0.0);
     }
     let scale = 10f64.powf(value.abs().log10().floor() + 1.0);
-    let r = math_round(value / scale, digits as i32).ok_or_else(|| {
-        Error::arg(
-            "digits",
-            "Rounding digits must be between 0 and 15, inclusive.",
-        )
-    })?;
+    let r = math_round(value / scale, digits as i32).ok_or(ProgramError::Digits)?;
     Ok(scale * r)
 }
 

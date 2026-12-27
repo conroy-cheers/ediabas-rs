@@ -79,7 +79,7 @@ pub struct Builder {
 
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
-        .ok_or_else(|| Error::msg(format!("Path is not valid Unicode: {}", path.display())))
+        .ok_or_else(|| Error::invalid(format!("Path is not valid Unicode: {}", path.display())))
 }
 
 impl Builder {
@@ -142,14 +142,14 @@ impl Builder {
         };
         let mut ed = Ediabas::new(&self.env, config.as_deref());
         for (name, value) in &self.settings {
-            ed.set_config(name, Some(value))?;
+            ed.set_config(name, Some(value));
         }
         if let Some(p) = &self.ecu_path {
-            ed.set_config("EcuPath", Some(path_text(p)?))?;
+            ed.set_config("EcuPath", Some(path_text(p)?));
         }
         if let Some(p) = &self.simulation {
-            ed.set_config("SimulationPath", Some(path_text(p)?))?;
-            ed.set_config("Simulation", Some("1"))?;
+            ed.set_config("SimulationPath", Some(path_text(p)?));
+            ed.set_config("Simulation", Some("1"));
         }
         let (kind, port) = match self.interface {
             Interface::Obd(p) => (Kind::Obd, p),
@@ -157,28 +157,28 @@ impl Builder {
             Interface::Ads(p) => (Kind::Ads, p),
             Interface::Enet(host) => {
                 if self.line_features.is_some() {
-                    return Err(Error::msg("Line features need a serial interface"));
+                    return Err(Error::invalid("Line features need a serial interface"));
                 }
                 if let Some(h) = host {
-                    ed.set_config("EnetRemoteHost", Some(&h))?;
+                    ed.set_config("EnetRemoteHost", Some(&h));
                 }
                 let mut interface = EnetInterface::new();
                 interface.set_certificate_source(self.certificate_source);
-                ed.set_interface(Box::new(interface))?;
+                ed.set_interface(Box::new(interface));
                 return Ok(ed);
             }
         };
         if self.certificate_source.is_some() {
-            return Err(Error::msg("Certificates need an Ethernet interface"));
+            return Err(Error::invalid("Certificates need an Ethernet interface"));
         }
         if let Some(p) = port.setting() {
-            ed.set_config("ObdComPort", Some(&p))?;
+            ed.set_config("ObdComPort", Some(&p));
         }
         let mut interface = ObdInterface::new(kind);
         if let Some(f) = self.line_features {
             interface.set_line_features(f);
         }
-        ed.set_interface(Box::new(interface))?;
+        ed.set_interface(Box::new(interface));
         Ok(ed)
     }
 }

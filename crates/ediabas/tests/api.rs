@@ -3,7 +3,8 @@
 use ediabas::iface::obd::LineFeatures;
 use ediabas::iface::s29::CertificateSource;
 use ediabas::{
-    Builder, Ediabas, ErrorCode, Interface, Port, Request, Result, ResultError, ResultType,
+    Builder, Ediabas, Error, ErrorCode, FileError, Interface, Port, Request, Result, ResultError,
+    ResultType,
 };
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
@@ -191,4 +192,26 @@ fn looks_into_the_program() -> Result<()> {
     assert!(ecu.job("NIX").run().is_err());
     assert_eq!(ecu.last_error(), ErrorCode::sys(8));
     Ok(())
+}
+
+#[test]
+fn says_what_is_wrong() {
+    let mut ed = builder().build().unwrap();
+    let file_error = |r: Result<_>| match r {
+        Err(Error::File { path, kind }) => (path, kind),
+        _ => panic!("no file error"),
+    };
+    let (path, kind) = file_error(ed.load("missing").map(drop));
+    assert!(path.ends_with("missing"), "{path}");
+    assert_eq!(kind, FileError::NotFound);
+
+    // a file that ends in the header
+    let dir = std::env::temp_dir().join(format!("ediabas-api-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("short.prg"), [1; 0x20]).unwrap();
+    let mut ed = Ediabas::builder().ecu_path(&dir).build().unwrap();
+    let mut ecu = ed.load("short").unwrap();
+    let (_, kind) = file_error(ecu.job("X").run().map(drop));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(kind, FileError::Truncated);
 }

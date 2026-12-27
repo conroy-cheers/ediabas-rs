@@ -181,9 +181,9 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
             auto_kwp1281: false,
             ..Default::default()
         });
-        ed.set_interface(Box::new(i))?;
+        ed.set_interface(Box::new(i));
     } else if let Some(i) = iface::from_name(&w[2]) {
-        ed.set_interface(i)?;
+        ed.set_interface(i);
     }
     ed.no_init_for_vjobs = w[4] == "1";
     let o = out.clone();
@@ -197,7 +197,7 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
     let steps = Arc::new(AtomicU64::new(0));
     let s = steps.clone();
     ed.on_abort(move || s.fetch_add(1, Relaxed) >= max);
-    ed.set_config("EcuPath", Some(names::dir_name(&w[5])))?;
+    ed.set_config("EcuPath", Some(names::dir_name(&w[5])));
     for job in &w[6..] {
         if let Some(ms) = job.strip_prefix('!').and_then(|t| t.parse().ok()) {
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -213,7 +213,7 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
         if let Err(e) = ed.execute(&request) {
             out.say(&format!(
                 "JOB-EX {} {}",
-                net_bool(e.is_ediabas()),
+                net_bool(e.code().is_some()),
                 esc(&e.to_string())
             ));
         }

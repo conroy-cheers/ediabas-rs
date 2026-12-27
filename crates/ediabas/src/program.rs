@@ -1,7 +1,7 @@
 //! Reader for compiled SGBDs (`.prg`, `.grp`).
 
 use crate::dotnet::{cp1252_decode, eq_ignore_case, starts_with_ignore_case, upper};
-use crate::error::{Error, Result};
+use crate::error::FileError;
 use crate::format::string_to_value;
 use crate::names::{self, FileNames};
 use indexmap::IndexMap;
@@ -12,13 +12,11 @@ pub(crate) const JOB_INIT: &str = "INITIALISIERUNG";
 pub(crate) const JOB_EXIT: &str = "ENDE";
 pub(crate) const JOB_IDENT: &str = "IDENTIFIKATION";
 
+type Result<T> = std::result::Result<T, FileError>;
+
 /// Contents of an SGBD file.  Everything except the header words is XORed with 0xF7.
 pub(crate) struct Program {
     data: Vec<u8>,
-}
-
-fn eof(what: &str) -> Error {
-    Error::msg(what)
 }
 
 impl Program {
@@ -28,24 +26,20 @@ impl Program {
         (!data.is_empty()).then(|| Arc::new(Program { data }))
     }
 
-    fn plain(&self, pos: usize, len: usize, what: &str) -> Result<&[u8]> {
+    fn plain(&self, pos: usize, len: usize) -> Result<&[u8]> {
         pos.checked_add(len)
             .and_then(|end| self.data.get(pos..end))
-            .ok_or_else(|| eof(what))
+            .ok_or(FileError::Truncated)
     }
 
-    fn word(&self, pos: usize, what: &str) -> Result<i32> {
-        let b = self.plain(pos, 4, what)?;
+    fn word(&self, pos: usize) -> Result<i32> {
+        let b = self.plain(pos, 4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     /// `ReadAndDecryptBytes`
     pub fn read(&self, pos: usize, len: usize) -> Result<Vec<u8>> {
-        Ok(self
-            .plain(pos, len, "ReadAndDecryptBytes")?
-            .iter()
-            .map(|b| b ^ 0xF7)
-            .collect())
+        Ok(self.plain(pos, len)?.iter().map(|b| b ^ 0xF7).collect())
     }
 
     /// Decrypted bytes up to the terminating zero (or 1024) and the position behind them.
@@ -54,13 +48,12 @@ impl Program {
         let tail = self.plain(
             pos.min(self.data.len()),
             self.data.len() - pos.min(self.data.len()),
-            "",
         )?;
         let window = &tail[..tail.len().min(LIMIT)];
         let (len, next) = match window.iter().position(|&b| b == 0xF7) {
             Some(n) => (n, n + 1),
             None if window.len() == LIMIT => (LIMIT, LIMIT),
-            None => return Err(eof("ReadAndDecryptBytes")),
+            None => return Err(FileError::Truncated),
         };
         let raw: Vec<u8> = window[..len].iter().map(|b| b ^ 0xF7).collect();
         Ok((cp1252_decode(&raw), pos + next))
@@ -76,22 +69,22 @@ fn le32(b: &[u8], at: usize) -> u32 {
 }
 
 fn count(n: i32) -> Result<usize> {
-    usize::try_from(n).map_err(|_| Error::overflow())
+    usize::try_from(n).map_err(|_| FileError::InvalidCount)
 }
 
 /// `GetFileType` payload: 0 for group files
 pub(crate) fn file_type(f: &Program) -> Result<u32> {
-    Ok(f.word(0x10, "GetFileType")? as u32)
+    Ok(f.word(0x10)? as u32)
 }
 
 /// `ReadAllUses`
 pub(crate) fn read_uses(f: &Program) -> Result<Vec<String>> {
-    let offset = f.word(0x7C, "ReadAllUses")?;
+    let offset = f.word(0x7C)?;
     if offset < 0 {
         return Ok(Vec::new());
     }
     let offset = offset as usize;
-    let n = count(f.word(offset, "ReadInt32")?)?;
+    let n = count(f.word(offset)?)?;
     (0..n)
         .map(|i| Ok(fixed_string(&f.read(offset + 4 + i * 0x100, 0x100)?)))
         .collect()
@@ -108,7 +101,7 @@ pub(crate) struct VersionInfo {
 
 /// `ReadVersionInfos`
 pub(crate) fn read_version(f: &Program) -> Result<VersionInfo> {
-    let offset = f.word(0x94, "ReadVersionInfos")?;
+    let offset = f.word(0x94)?;
     if offset < 0 {
         return Ok(VersionInfo::default());
     }
@@ -133,11 +126,11 @@ pub(crate) struct Descriptions {
 /// `ReadDescriptions`
 fn read_descriptions(f: &Program) -> Result<Descriptions> {
     let mut d = Descriptions::default();
-    let offset = f.word(0x90, "ReadDescriptions")?;
+    let offset = f.word(0x90)?;
     if offset < 0 {
         return Ok(d);
     }
-    let n = f.word(offset as usize, "ReadInt32")?.max(0) as usize;
+    let n = f.word(offset as usize)?.max(0) as usize;
     let mut list = Vec::new();
     let mut job: Option<String> = None;
     let mut record: Vec<u8> = Vec::new();
@@ -148,7 +141,7 @@ fn read_descriptions(f: &Program) -> Result<Descriptions> {
         }
     };
     for i in 0..n {
-        record.push(f.plain(offset as usize + 4 + i, 1, "ReadAndDecryptBytes")?[0] ^ 0xF7);
+        record.push(f.plain(offset as usize + 4 + i, 1)?[0] ^ 0xF7);
         if record.len() >= 1098 {
             record.push(b'\n');
         }
@@ -218,12 +211,19 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
-    pub fn new(program: Arc<Program>, version: VersionInfo, jobs: Jobs) -> Result<Self> {
+    /// Reads the file.  `base` returns the jobs of a base file.
+    pub fn read(program: Arc<Program>, mut base: impl FnMut(&str) -> Vec<JobInfo>) -> Result<Self> {
+        let uses = read_uses(&program)?;
+        let version = read_version(&program)?;
+        let mut jobs = read_jobs(&program, None)?;
+        for name in uses {
+            jobs.extend(base(&name));
+        }
         Ok(Loaded {
             tables: TableSet::read(&program)?,
             program,
             version,
-            jobs,
+            jobs: Jobs::new(jobs),
             initialized: false,
             closed: false,
             descriptions: None,
@@ -243,23 +243,22 @@ impl Loaded {
         let Some(i) = self.tables.index_of(name) else {
             return Ok(None);
         };
-        self.tables.index_table(i)?;
         self.tables.lines(i).map(Some)
     }
 }
 
 /// `GetJobList`
 pub(crate) fn read_jobs(f: &Program, base: Option<&str>) -> Result<Vec<JobInfo>> {
-    let array_size = match f.word(0x18, "GetJobList")? {
+    let array_size = match f.word(0x18)? {
         0 => 1024,
         n => n as u32,
     };
-    let offset = f.word(0x88, "GetJobList")?;
+    let offset = f.word(0x88)?;
     if offset < 0 {
         return Ok(Vec::new());
     }
     let offset = offset as usize;
-    let n = f.word(offset, "ReadInt32")?.max(0) as usize;
+    let n = f.word(offset)?.max(0) as usize;
     (0..n)
         .map(|i| {
             let b = f.read(offset + 4 + i * 0x44, 0x44)?;
@@ -273,7 +272,7 @@ pub(crate) fn read_jobs(f: &Program, base: Option<&str>) -> Result<Vec<JobInfo>>
         .collect()
 }
 
-struct TableIndex {
+pub(crate) struct TableIndex {
     columns: HashMap<String, usize>,
     /// file positions, `[row][column]`, row 0 is the header
     entries: Vec<Vec<usize>>,
@@ -304,7 +303,7 @@ impl TableSet {
             tables: Vec::new(),
             names: IndexMap::new(),
         };
-        let offset = file.word(0x84, "ReadAllTables")?;
+        let offset = file.word(0x84)?;
         if offset < 0 {
             return Ok(set);
         }
@@ -320,9 +319,7 @@ impl TableSet {
                 index: None,
             };
             if set.names.insert(upper(&t.name), i).is_some() {
-                return Err(Error::msg(
-                    "An item with the same key has already been added.",
-                ));
+                return Err(FileError::DuplicateName);
             }
             set.tables.push(t);
         }
@@ -334,14 +331,19 @@ impl TableSet {
     }
 
     /// `IndexTable`
-    pub fn index_table(&mut self, idx: usize) -> Result<()> {
+    pub fn index_table(&mut self, idx: usize) -> Result<&mut TableIndex> {
+        let index = match self.tables[idx].index.take() {
+            Some(i) => i,
+            None => self.read_index(idx)?,
+        };
+        Ok(self.tables[idx].index.insert(index))
+    }
+
+    fn read_index(&self, idx: usize) -> Result<TableIndex> {
         let t = &self.tables[idx];
-        if t.index.is_some() {
-            return Ok(());
-        }
         let rows = t.rows.wrapping_add(1);
         if rows as usize > 0x7FFF_FFC7 {
-            return Err(Error::msg("Array dimensions exceeded supported range."));
+            return Err(FileError::TooLarge);
         }
         let mut pos = t.column_offset as usize;
         let mut ix = TableIndex {
@@ -357,26 +359,19 @@ impl TableSet {
                 let (text, next) = self.file.item(pos)?;
                 pos = next;
                 if row == 0 && ix.columns.insert(upper(&text), col as usize).is_some() {
-                    return Err(Error::msg(
-                        "An item with the same key has already been added.",
-                    ));
+                    return Err(FileError::DuplicateName);
                 }
             }
             ix.entries.push(line);
         }
-        self.tables[idx].index = Some(ix);
-        Ok(())
+        Ok(ix)
     }
 
-    /// All rows including the header; the table must be indexed.
-    pub fn lines(&self, idx: usize) -> Result<Vec<Vec<String>>> {
-        let ix = self.tables[idx]
-            .index
-            .as_ref()
-            .ok_or_else(Error::null_ref)?;
-        ix.entries
-            .iter()
-            .map(|r| r.iter().map(|&p| Ok(self.file.item(p)?.0)).collect())
+    /// All rows including the header
+    pub fn lines(&mut self, idx: usize) -> Result<Vec<Vec<String>>> {
+        let file = self.file.clone();
+        let rows = self.index_table(idx)?.entries.iter();
+        rows.map(|r| r.iter().map(|&p| Ok(file.item(p)?.0)).collect())
             .collect()
     }
 
@@ -394,12 +389,9 @@ impl TableSet {
     }
 
     /// `GetTableEntry` once table, row and column are known to be valid
-    pub fn entry(&self, idx: i32, row: i32, column: usize) -> Result<String> {
-        let ix = self
-            .get(idx)
-            .and_then(|t| t.index.as_ref())
-            .ok_or_else(Error::null_ref)?;
-        Ok(self.file.item(ix.entries[row as usize + 1][column])?.0)
+    pub fn entry(&mut self, idx: i32, row: i32, column: usize) -> Result<String> {
+        let pos = self.index_table(idx as usize)?.entries[row as usize + 1][column];
+        Ok(self.file.item(pos)?.0)
     }
 
     /// `SeekTable`: `(row, found)`
@@ -408,11 +400,10 @@ impl TableSet {
             return Ok((-1, false));
         };
         let file = self.file.clone();
-        let t = &mut self.tables[idx as usize];
-        let last = t.rows.wrapping_sub(1) as i32;
-        let ix = t.index.as_mut().ok_or_else(Error::null_ref)?;
+        let last = self.tables[idx as usize].rows.wrapping_sub(1) as i32;
+        let ix = self.index_table(idx as usize)?;
         let row_text =
-            |(i, r): (usize, &Vec<usize>)| Ok::<_, Error>((i as u32, file.item(r[col])?.0));
+            |(i, r): (usize, &Vec<usize>)| Ok::<_, FileError>((i as u32, file.item(r[col])?.0));
         let rows = || ix.entries.iter().skip(1).enumerate().map(row_text);
         let hit = match key {
             Seek::Text(s) => {

@@ -63,12 +63,12 @@ impl Request {
         for args in [&self.args, &self.standard_args] {
             if let Args::Text(list) = args {
                 if let Some(a) = list.iter().find(|a| a.contains(';')) {
-                    return Err(Error::msg(format!("Argument contains ';': '{a}'")));
+                    return Err(Error::invalid(format!("Argument contains ';': '{a}'")));
                 }
             }
         }
         match self.results.iter().find(|r| r.contains(';')) {
-            Some(r) => Err(Error::msg(format!("Result name contains ';': '{r}'"))),
+            Some(r) => Err(Error::invalid(format!("Result name contains ';': '{r}'"))),
             None => Ok(()),
         }
     }
@@ -87,8 +87,9 @@ impl FromStr for Request {
         for name in next().split(';').filter(|n| !n.is_empty()) {
             let key = crate::dotnet::upper(name);
             if r.results.contains(&key) {
-                let m = "An item with the same key has already been added.";
-                return Err(Error::msg(format!("{m} Key: {key}")));
+                return Err(Error::invalid(format!(
+                    "Result name occurs twice: '{name}'"
+                )));
             }
             r.results.push(key);
         }
@@ -122,7 +123,9 @@ impl Ecu<'_> {
 
     /// Header and rows of a table
     pub fn table(&mut self, name: &str) -> Result<Option<Vec<Vec<String>>>> {
-        self.ed.open_sgbd()?.table_lines(name)
+        let loaded = self.ed.open_sgbd()?;
+        let lines = loaded.table_lines(name);
+        lines.map_err(|e| Error::file(self.ed.sgbd_file_name(), e))
     }
 
     /// The file name of the SGBD

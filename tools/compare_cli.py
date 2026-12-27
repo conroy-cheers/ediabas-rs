@@ -14,6 +14,8 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import compare
+
 
 def jobs_of(path):
     data = bytes(b ^ 0xF7 for b in open(path, "rb").read())
@@ -71,7 +73,9 @@ def run(cmd, out, to_file):
     text = open(out, "rb").read() if os.path.exists(out) else b""
     program = os.path.dirname(os.path.abspath(next(c for c in cmd if c.endswith((".dll", "ediabastest")))))
     clean = lambda b: re.sub(rb"\r?\n   at [^\n]*(?=\n|$)", b"", b.replace(b"\xef\xbb\xbf", b"").replace(program.encode(), b"<program>"))
-    return clean(text), clean(p.stdout).replace(b"EdiabasTest", b"ediabastest"), p.returncode
+    # errors without an EDIABAS code are compared by their kind, the original has several lines for one
+    kinds = lambda b: "\n".join(compare.kind(l) for l in b.decode("latin-1").split("\n") if not compare.WRAPPER.match(l.rstrip("\r"))).encode()
+    return kinds(clean(text)), kinds(clean(p.stdout)).replace(b"EdiabasTest", b"ediabastest"), p.returncode
 
 
 def main():

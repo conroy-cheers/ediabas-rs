@@ -7,12 +7,12 @@ use super::hsfz::{Conn, ConnType, Detect, Diag, Routing, Shared, Wire, DOIP_VERS
 use super::s29::{self, CertificateSource, Identity, Paths};
 use super::tls::{TlsError, TlsStream};
 use super::{
-    bmw_fast_len, checksum_sum, icom, log_words, pki, update_answer_len, EdInterface, Simulation,
-    IFH, NO_VOLTAGE,
+    bmw_fast_len, checksum_sum, icom, log_answer_len, log_words, pki, EdInterface, Failure, Result,
+    Session, Simulation, IFH,
 };
 use crate::ctx::{Ctx, LogLevel};
 use crate::dotnet::{eq_ignore_case, is_white, starts_with_ignore_case};
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::ErrorCode;
 use crate::format::string_to_value;
 use crate::ini::IniFile;
 use crate::simfile::SimAddr;
@@ -73,6 +73,7 @@ struct Timing {
 }
 
 pub struct EnetInterface {
+    session: Session,
     sim: Simulation,
     rplus: Option<String>,
     set: Settings,
@@ -99,6 +100,7 @@ pub struct EnetInterface {
 impl EnetInterface {
     pub fn new() -> Self {
         EnetInterface {
+            session: Session::default(),
             sim: Simulation::default(),
             rplus: None,
             set: Settings {
@@ -157,30 +159,30 @@ impl EnetInterface {
     }
 
     /// Writes a message after those of the receiver thread.
-    fn log(&self, ctx: &mut Ctx, f: impl FnOnce() -> String) {
-        self.log_receiver(ctx);
-        ctx.log(LogLevel::Ifh, f);
+    fn log(&self, f: impl FnOnce() -> String) {
+        self.log_receiver();
+        self.session.log.ifh(f);
     }
 
-    fn log_receiver(&self, ctx: &mut Ctx) {
+    fn log_receiver(&self) {
         let pending = std::mem::take(&mut self.rx.lock().log);
         for (data, info) in pending {
             match data {
-                Some(d) => ctx.log_data(LogLevel::Ifh, &d, info),
-                None => ctx.log(LogLevel::Ifh, || info.into()),
+                Some(d) => self.session.log.data(&d, info),
+                None => self.session.log.text(info),
             }
         }
     }
 
-    fn log_tel(&self, ctx: &mut Ctx, data: &[u8], info: &str) {
-        self.log_receiver(ctx);
-        ctx.log_data(LogLevel::Ifh, data, info);
+    fn log_tel(&self, data: &[u8], info: &str) {
+        self.log_receiver();
+        self.session.log.data(data, info);
     }
 
     /// Is the diagnostic stream open?  Takes over a disconnect made by the receiver thread.
-    fn online(&mut self, ctx: &mut Ctx) -> bool {
+    fn online(&mut self) -> bool {
         if self.diag.is_some() && self.rx.lock().lost {
-            self.log_receiver(ctx);
+            self.log_receiver();
             self.diag = None;
             self.control = None;
             self.reconnect_required = true;
@@ -193,21 +195,19 @@ impl EnetInterface {
     }
 
     /// `DetectedVehicles`
-    fn detect(&self, ctx: &mut Ctx, host: &str, modes: &[Mode]) -> Vec<Conn> {
-        self.log(ctx, || format!("DetectedVehicles: RemoteHostConfig={host}"));
+    fn detect(&self, host: &str, modes: &[Mode]) -> Vec<Conn> {
+        self.log(|| format!("DetectedVehicles: RemoteHostConfig={host}"));
         let auto = starts_with_ignore_case(host, "auto");
         let filter: Option<Ipv4Addr> = host.split(':').next().and_then(parse_ip);
         if !auto {
             let Some(ip) = filter else { return Vec::new() };
-            self.log(ctx, || format!("DetectedVehicles: RemoteHostIP={ip}"));
+            self.log(|| format!("DetectedVehicles: RemoteHostIP={ip}"));
         }
         let (hsfz, doip) = (modes.contains(&Mode::Hsfz), modes.contains(&Mode::DoIp));
         let name = |b| if b { "True" } else { "False" };
-        self.log(ctx, || {
-            format!("DetectedVehicles: HSFZ={}, DoIp={}", name(hsfz), name(doip))
-        });
+        self.log(|| format!("DetectedVehicles: HSFZ={}, DoIp={}", name(hsfz), name(doip)));
         if !hsfz && !doip {
-            self.log(ctx, || "DetectedVehicles: No protocol specified".into());
+            self.log(|| "DetectedVehicles: No protocol specified".into());
             return Vec::new();
         }
         let mut adapters = if auto {
@@ -244,15 +244,15 @@ impl EnetInterface {
             ("ICOM owner filter", d.icom_owner.map(|o| format!("'{o}'"))),
         ] {
             if let Some(v) = value {
-                self.log(ctx, || format!("DetectedVehicles: UDP {name}: {v}"));
+                self.log(|| format!("DetectedVehicles: UDP {name}: {v}"));
             }
         }
-        d.run(&self.rx.cancel, |s| ctx.log(LogLevel::Ifh, || s))
+        d.run(&self.rx.cancel, |s| self.session.log.ifh(|| s))
             .unwrap_or_default()
     }
 
     /// Splits `ip[:protocol[:port[:port]]]`; the protocol is optional
-    fn parse_host(&mut self, ctx: &mut Ctx, modes: &mut Vec<Mode>) -> Option<Conn> {
+    fn parse_host(&mut self, modes: &mut Vec<Mode>) -> Option<Conn> {
         let host = self.set.remote_host.clone();
         let parts: Vec<&str> = host.split(':').collect();
         let named = |s: &str| parts.get(1).is_some_and(|p| eq_ignore_case(p, s));
@@ -275,10 +275,8 @@ impl EnetInterface {
         };
         let (a, b) = (port(), port());
         let Some(ip) = parse_ip(parts[0]) else {
-            self.log(ctx, || {
-                "InterfaceConnect exception: An invalid IP address was specified.".into()
-            });
-            self.disconnect_net(ctx, false);
+            self.log(|| "InterfaceConnect exception: An invalid IP address was specified.".into());
+            self.disconnect_net(false);
             return None;
         };
         let mut c = Conn::new(kind, ip);
@@ -308,22 +306,22 @@ impl EnetInterface {
     }
 
     /// `InterfaceConnect(reconnect)`
-    fn connect_net(&mut self, ctx: &mut Ctx, reconnect: bool) -> Result<bool> {
-        let r = self.try_connect(ctx, reconnect);
+    fn connect_net(&mut self, reconnect: bool) -> Result<bool> {
+        let r = self.try_connect(reconnect);
         if let Err(e) = &r {
-            self.log(ctx, || format!("InterfaceConnect exception: {e}"));
-            self.disconnect_net(ctx, reconnect);
+            self.log(|| format!("InterfaceConnect exception: {e}"));
+            self.disconnect_net(reconnect);
         }
         r
     }
 
-    fn try_connect(&mut self, ctx: &mut Ctx, reconnect: bool) -> Result<bool> {
-        if self.online(ctx) {
+    fn try_connect(&mut self, reconnect: bool) -> Result<bool> {
+        if self.online() {
             return Ok(true);
         }
         let (host, rplus) = (self.set.remote_host.clone(), self.rplus.clone());
         let flag = if reconnect { "True" } else { "False" };
-        self.log(ctx, || {
+        self.log(|| {
             format!(
                 "Connect to: '{host}', Reconnect: {flag}, RPLUS: '{}'",
                 rplus.as_deref().unwrap_or("")
@@ -332,7 +330,7 @@ impl EnetInterface {
         self.rx.cancel.store(false, Ordering::Relaxed);
         let mut modes = Vec::new();
         if reconnect {
-            self.log(ctx, || "Reconnect: Use Last RPLUS Mode=False".into());
+            self.log(|| "Reconnect: Use Last RPLUS Mode=False".into());
             modes.push(if self.doip { Mode::DoIp } else { Mode::Hsfz });
         } else {
             self.host = None;
@@ -351,16 +349,16 @@ impl EnetInterface {
             }
         }
         if rplus.is_some() {
-            self.log(ctx, || "*** RPLUS is not supported".into());
+            self.log(|| "*** RPLUS is not supported".into());
             return Ok(false);
         }
         if self.host.is_none() {
             self.host = if starts_with_ignore_case(&host, "auto") {
-                let found = self.detect(ctx, &host, &modes).into_iter().next();
+                let found = self.detect(&host, &modes).into_iter().next();
                 if let Some(c) = &found {
-                    self.log(ctx, || format!("Received: Connection={c}"));
+                    self.log(|| format!("Received: Connection={c}"));
                     if c.is_rplus() {
-                        self.log(ctx, || "*** RPLUS is not supported".into());
+                        self.log(|| "*** RPLUS is not supported".into());
                         return Ok(false);
                     }
                     if c.is_doip() {
@@ -371,7 +369,7 @@ impl EnetInterface {
                 }
                 found
             } else {
-                self.parse_host(ctx, &mut modes)
+                self.parse_host(&mut modes)
             };
         }
         let Some(host) = self.host.clone() else {
@@ -379,9 +377,7 @@ impl EnetInterface {
         };
         if modes.is_empty() {
             let p = self.set.vehicle_protocol.clone();
-            self.log(ctx, || {
-                format!("No valid vehicle protocol specified: '{p}'")
-            });
+            self.log(|| format!("No valid vehicle protocol specified: '{p}'"));
             return Ok(false);
         }
         for mode in modes {
@@ -390,14 +386,14 @@ impl EnetInterface {
             let mut secure = None;
             if self.doip {
                 let ip = host.ip.to_string();
-                let Some(found) = self.detect(ctx, &ip, &[Mode::DoIp]).into_iter().next() else {
-                    self.log(ctx, || format!("No DoIp UDP response for host: '{ip}'"));
+                let Some(found) = self.detect(&ip, &[Mode::DoIp]).into_iter().next() else {
+                    self.log(|| format!("No DoIp UDP response for host: '{ip}'"));
                     continue;
                 };
                 target = found;
                 self.host = Some(target.clone());
                 if self.is_ssl() {
-                    match self.load_certificates(ctx, &target.vin)? {
+                    match self.load_certificates(&target.vin)? {
                         Trust::Roots(roots) => secure = Some(roots),
                         Trust::Nothing => continue,
                         Trust::NoIdentity => break,
@@ -412,14 +408,14 @@ impl EnetInterface {
             };
             let port = if own >= 0 { own } else { std };
             if !reconnect {
-                self.reserve_icom(ctx, &target, true);
+                self.reserve_icom(&target, true);
             }
-            match self.open(ctx, target.ip, port, secure.as_deref(), reconnect) {
+            match self.open(target.ip, port, secure.as_deref(), reconnect) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => {
-                    self.log(ctx, || format!("InterfaceConnect exception: {e}"));
-                    self.disconnect_net(ctx, reconnect);
+                    self.log(|| format!("InterfaceConnect exception: {e}"));
+                    self.disconnect_net(reconnect);
                     return Err(e);
                 }
             }
@@ -430,13 +426,12 @@ impl EnetInterface {
     /// Opens the diagnostic connection; `false` if the next protocol should be tried.
     fn open(
         &mut self,
-        ctx: &mut Ctx,
         ip: Ipv4Addr,
         port: i32,
         secure: Option<&[pki::Cert]>,
         reconnect: bool,
     ) -> Result<bool> {
-        self.log(ctx, || format!("Connecting to: {ip}:{port}"));
+        self.log(|| format!("Connecting to: {ip}:{port}"));
         let tester = if self.doip {
             self.set.doip_tester
         } else {
@@ -446,7 +441,7 @@ impl EnetInterface {
         self.rx = Arc::default();
         let wire = match self.open_tcp(ip, port) {
             Ok(s) => match secure {
-                Some(roots) => self.start_tls(ctx, s, ip, roots)?,
+                Some(roots) => self.start_tls(s, ip, roots)?,
                 None => Ok(Wire::Tcp(s)),
             },
             Err(e) => Err(e.to_string()),
@@ -457,26 +452,24 @@ impl EnetInterface {
         match opened {
             Ok(d) => self.diag = Some(d),
             Err(e) => {
-                self.log(ctx, || format!("InterfaceConnect exception: {e}"));
-                self.disconnect_net(ctx, reconnect);
+                self.log(|| format!("InterfaceConnect exception: {e}"));
+                self.disconnect_net(reconnect);
                 return Ok(false);
             }
         }
-        self.log(ctx, || format!("Connected to: {ip}:{port}"));
+        self.log(|| format!("Connected to: {ip}:{port}"));
         self.reconnect_required = false;
         if self.doip {
-            if !self.activate_routing(ctx) {
-                self.disconnect_net(ctx, reconnect);
+            if !self.activate_routing() {
+                self.disconnect_net(reconnect);
                 return Ok(false);
             }
             let s29 = eq_ignore_case(&self.set.authentication, "S29");
-            self.log(ctx, || {
-                format!("Authenticate S29: {}", if s29 { "True" } else { "False" })
-            });
-            if s29 && !reconnect && !self.authenticate(ctx)? {
+            self.log(|| format!("Authenticate S29: {}", if s29 { "True" } else { "False" }));
+            if s29 && !reconnect && !self.authenticate()? {
                 let code = SEC(36);
-                self.log(ctx, || format!("*** DoIp authentication failed: {code}"));
-                ctx.set_error(code)?;
+                self.log(|| format!("*** DoIp authentication failed: {code}"));
+                self.session.tolerate(code)?;
                 // like in the original, the connection stays open if the error is masked
                 return Ok(true);
             }
@@ -484,12 +477,37 @@ impl EnetInterface {
         Ok(self.is_connected())
     }
 
+    /// Connects again if the last connection was lost.
+    fn ensure_connection(&mut self) -> Result<()> {
+        self.online();
+        if self.reconnect_required {
+            self.disconnect_net(true);
+            if !self.connect_net(true)? {
+                self.reconnect_required = true;
+                return Err(IFH(3).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_connected(&self) -> Result<()> {
+        if self.connected() {
+            Ok(())
+        } else {
+            Err(IFH(56).into())
+        }
+    }
+
+    fn simulated(&self) -> bool {
+        self.session.live.simulation().is_some()
+    }
+
     // ---- secured connections -------------------------------------------------------------------
 
     /// Loads the trusted certificates, the key of this computer, and the certificates for the
     /// authentication.
-    fn load_certificates(&mut self, ctx: &mut Ctx, vin: &str) -> Result<Trust> {
-        self.log_receiver(ctx);
+    fn load_certificates(&mut self, vin: &str) -> Result<Trust> {
+        self.log_receiver();
         let mut messages = Vec::new();
         let log = &mut |t| messages.push(t);
         let paths = self.set.paths.clone();
@@ -547,10 +565,10 @@ impl EnetInterface {
             Trust::Roots(roots)
         };
         for t in messages {
-            ctx.log(LogLevel::Ifh, || t);
+            self.session.log.ifh(|| t);
         }
         if matches!(trust, Trust::NoIdentity) {
-            ctx.set_error(SEC(36))?;
+            self.session.tolerate(SEC(36))?;
         }
         Ok(trust)
     }
@@ -558,7 +576,6 @@ impl EnetInterface {
     /// `CreateBcSslStream`, `CreateSslStream`; the inner error is one that is only logged
     fn start_tls(
         &mut self,
-        ctx: &mut Ctx,
         socket: TcpStream,
         ip: Ipv4Addr,
         roots: &[pki::Cert],
@@ -566,7 +583,7 @@ impl EnetInterface {
         let bouncy_castle = self.set.bouncy_castle;
         let cancel = &self.rx.cancel;
         let r = TlsStream::connect(socket, ip.into(), roots, cancel, bouncy_castle, |t| {
-            ctx.log(LogLevel::Ifh, || t)
+            self.session.log.ifh(|| t)
         });
         let e = match r {
             Ok(s) => return Ok(Ok(Wire::Tls(s))),
@@ -577,18 +594,16 @@ impl EnetInterface {
                 TlsError::Io(_) => ("", IFH(3)),
                 _ => ("TLS ", SEC(2)),
             };
-            self.log(ctx, || {
-                format!("*** CreateBcSslStream {kind}exception: {e}")
-            });
-            ctx.set_error(code)?;
+            self.log(|| format!("*** CreateBcSslStream {kind}exception: {e}"));
+            self.session.tolerate(code)?;
         } else if matches!(&e, TlsError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut) {
-            self.log(ctx, || "*** CreateSslStream auth timeout".into());
+            self.log(|| "*** CreateSslStream auth timeout".into());
         }
         Ok(Err(e.to_string()))
     }
 
     /// `DoIpAuthenticate`
-    fn authenticate(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn authenticate(&mut self) -> Result<bool> {
         let timing = std::mem::replace(
             &mut self.timing,
             Timing {
@@ -597,40 +612,35 @@ impl EnetInterface {
                 retry_nr78: 0,
             },
         );
-        let r = self.authenticate_steps(ctx);
+        let r = self.authenticate_steps();
         self.timing = timing;
         r
     }
 
-    fn authenticate_steps(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn authenticate_steps(&mut self) -> Result<bool> {
         let request = [0x82, GATEWAY, 0xF1, 0x29, 0x08];
-        let Some(config) = self.auth_step(ctx, &request, 3, ["conf request", "conf response"])?
-        else {
+        let Some(config) = self.auth_step(&request, 3, ["conf request", "conf response"])? else {
             return Ok(false);
         };
         let kind = config.data()[2];
-        self.log(ctx, || format!("DoIp auth configuration: {kind:02X}"));
+        self.log(|| format!("DoIp auth configuration: {kind:02X}"));
         let Some((chain, key)) = self
             .identity
             .as_ref()
             .map(|i| (i.chain.clone(), i.key.clone()))
         else {
-            self.log(ctx, || {
-                "*** No S29 certificate selected for DoIp authentication".into()
-            });
+            self.log(|| "*** No S29 certificate selected for DoIp authentication".into());
             return Ok(false);
         };
-        let request = s29::certificate_request(GATEWAY, &chain).map_err(Error::msg)?;
+        let request = s29::certificate_request(GATEWAY, &chain).map_err(|_| Failure::Malformed)?;
         let Some(answer) =
-            self.auth_step(ctx, &request, 3 + 2 + 16, ["cert request", "cert response"])?
+            self.auth_step(&request, 3 + 2 + 16, ["cert request", "cert response"])?
         else {
             return Ok(false);
         };
         let kind = answer.data()[2];
         if kind != 0x11 {
-            self.log(ctx, || {
-                format!("*** DoIp auth cert response type invalid: {kind:02X}")
-            });
+            self.log(|| format!("*** DoIp auth cert response type invalid: {kind:02X}"));
             return Ok(false);
         }
         let problem = match s29::first_parameter(&answer.data()[3..]) {
@@ -639,29 +649,24 @@ impl EnetInterface {
             Some(_) => "",
         };
         if !problem.is_empty() {
-            self.log_tel(ctx, &answer.0, problem);
+            self.log_tel(&answer.0, problem);
             return Ok(false);
         }
         let challenge = s29::first_parameter(&answer.data()[3..]).unwrap_or_default();
         let request = match s29::proof_request(GATEWAY, &key, challenge) {
             Ok(r) => r,
             Err(_) => {
-                self.log(ctx, || {
-                    "*** DoIp auth proof of ownership calculation failed".into()
-                });
+                self.log(|| "*** DoIp auth proof of ownership calculation failed".into());
                 return Ok(false);
             }
         };
         // the original has the same text here as for the certificates
-        let Some(answer) = self.auth_step(ctx, &request, 3, ["proof request", "cert response"])?
-        else {
+        let Some(answer) = self.auth_step(&request, 3, ["proof request", "cert response"])? else {
             return Ok(false);
         };
         let kind = answer.data()[2];
         if kind != 0x12 {
-            self.log(ctx, || {
-                format!("*** DoIp auth proof response type invalid: {kind:02X}")
-            });
+            self.log(|| format!("*** DoIp auth proof response type invalid: {kind:02X}"));
         }
         Ok(kind == 0x12)
     }
@@ -669,19 +674,18 @@ impl EnetInterface {
     /// Sends a request of service 29 and checks the length and the service of the answer.
     fn auth_step(
         &mut self,
-        ctx: &mut Ctx,
         request: &[u8],
         min_len: usize,
         [sent, received]: [&str; 2],
     ) -> Result<Option<Answer>> {
-        let Ok(answer) = self.transmit_once(ctx, request)? else {
-            self.log(ctx, || format!("*** Sending DoIp auth {sent} failed"));
+        let Ok(answer) = self.transmit_once(request)? else {
+            self.log(|| format!("*** Sending DoIp auth {sent} failed"));
             return Ok(None);
         };
         let answer = Answer(answer);
         let data = answer.data();
         if data.len() < min_len || data[0] != 0x29 | 0x40 {
-            self.log_tel(ctx, &answer.0, &format!("*** DoIp auth {received} invalid"));
+            self.log_tel(&answer.0, &format!("*** DoIp auth {received} invalid"));
             return Ok(None);
         }
         Ok(Some(answer))
@@ -690,18 +694,18 @@ impl EnetInterface {
     // ---- ICOM ----------------------------------------------------------------------------------
 
     /// Reserves or releases the ICOM, if this is one.  The connection does not depend on the result.
-    fn reserve_icom(&self, ctx: &mut Ctx, host: &Conn, allocate: bool) {
+    fn reserve_icom(&self, host: &Conn, allocate: bool) {
         let wanted = self.set.icom_allocate && (allocate || !self.set.icom_keep);
         if !wanted || host.kind != ConnType::Icom {
             return;
         }
         let name = if allocate { "Allocate" } else { "Deallocate" };
-        self.log(ctx, || format!("{name} ICOM at: {}", host.ip));
+        self.log(|| format!("{name} ICOM at: {}", host.ip));
         // the cancellation of a job must not prevent the release
         let outcome = icom::request(host.ip, allocate, ICOM_TIMEOUT, || {
             allocate && self.rx.cancel.load(Ordering::Relaxed)
         });
-        self.log(ctx, || {
+        self.log(|| {
             let result = match outcome {
                 icom::Outcome::Done(c) if c == 0 || !allocate => format!("ok: Code={c}"),
                 icom::Outcome::Done(c) => format!("rejected: Code={c}"),
@@ -711,7 +715,7 @@ impl EnetInterface {
             };
             format!("{name} ICOM {result}")
         });
-        self.log(ctx, || format!("{name} ICOM finished"));
+        self.log(|| format!("{name} ICOM finished"));
     }
 
     fn is_connected(&self) -> bool {
@@ -719,32 +723,42 @@ impl EnetInterface {
     }
 
     /// `InterfaceDisconnect(reconnect)`
-    fn disconnect_net(&mut self, ctx: &mut Ctx, reconnect: bool) {
-        self.log(ctx, || "Disconnect".into());
+    fn disconnect_net(&mut self, reconnect: bool) {
+        self.log(|| "Disconnect".into());
         let messages = self.diag.take().map_or(&[][..], Diag::close);
         for m in messages {
-            self.log(ctx, || m.to_string());
+            self.log(|| m.to_string());
         }
         self.control = None;
         if !reconnect {
             self.machine_key = None;
             self.identity = None;
             if let Some(host) = self.host.take() {
-                self.reserve_icom(ctx, &host, false);
+                self.reserve_icom(&host, false);
             }
         }
         self.reconnect_required = false;
     }
 
     /// Reconnects after an error; `false` if the vehicle cannot be reached any more
-    fn reconnect(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        self.disconnect_net(ctx, true);
-        if self.connect_net(ctx, true)? {
+    fn reconnect(&mut self) -> Result<bool> {
+        self.disconnect_net(true);
+        if self.connect_net(true)? {
             return Ok(true);
         }
-        self.log(ctx, || "*** Reconnect failed".into());
+        self.log(|| "*** Reconnect failed".into());
         self.reconnect_required = true;
         Ok(false)
+    }
+
+    /// Reconnects while a telegram is sent.  An error leads to another attempt.
+    fn try_reconnect(&mut self) -> std::io::Result<bool> {
+        self.reconnect().map_err(|e| {
+            if let Failure::Code(c) = e {
+                self.session.note(c);
+            }
+            std::io::Error::other(e)
+        })
     }
 
     // ---- DoIP routing --------------------------------------------------------------------------
@@ -759,7 +773,7 @@ impl EnetInterface {
     }
 
     /// `DoIpRoutingActivation`
-    fn activate_routing(&mut self, ctx: &mut Ctx) -> bool {
+    fn activate_routing(&mut self) -> bool {
         for _ in 0..2 {
             self.rx.lock().routing = Routing::Requested;
             let [hi, lo] = (self.set.doip_tester as u16).to_be_bytes();
@@ -789,47 +803,47 @@ impl EnetInterface {
                 .as_mut()
                 .is_some_and(|d| d.write(&request).is_ok())
             {
-                self.log(ctx, || "Sending DoIp routing request failed".into());
+                self.log(|| "Sending DoIp routing request failed".into());
                 return false;
             }
-            if self.wait_routing(ctx) {
+            if self.wait_routing() {
                 return true;
             }
-            self.log(ctx, || "Receiving DoIp routing response failed".into());
+            self.log(|| "Receiving DoIp routing response failed".into());
         }
         false
     }
 
     /// `WaitForDoIpRoutingResponse`
-    fn wait_routing(&mut self, ctx: &mut Ctx) -> bool {
+    fn wait_routing(&mut self) -> bool {
         let timeout = self.ack_wait();
         let start = Instant::now();
         loop {
-            if !self.online(ctx) || self.rx.cancel.load(Ordering::Relaxed) {
+            if !self.online() || self.rx.cancel.load(Ordering::Relaxed) {
                 return false;
             }
             let state = self.rx.lock().routing;
             match state {
                 Routing::Requested => {}
                 Routing::Rejected => {
-                    self.log(ctx, || "DoIp routing response: Rejected".into());
+                    self.log(|| "DoIp routing response: Rejected".into());
                     return false;
                 }
                 Routing::Accepted => {
-                    self.log(ctx, || "DoIp routing response: Accepted".into());
+                    self.log(|| "DoIp routing response: Accepted".into());
                     return true;
                 }
                 Routing::None => {
-                    self.log(ctx, || "DoIp routing state invalid".into());
+                    self.log(|| "DoIp routing state invalid".into());
                     return false;
                 }
             }
             if !self.rx.wait(timeout) {
-                self.log(ctx, || "*** DoIp routing event response timeout".into());
+                self.log(|| "*** DoIp routing event response timeout".into());
                 return false;
             }
             if start.elapsed() > timeout {
-                self.log(ctx, || "*** DoIp routing response timeout".into());
+                self.log(|| "*** DoIp routing response timeout".into());
                 return false;
             }
         }
@@ -837,38 +851,38 @@ impl EnetInterface {
 
     // ---- telegrams -----------------------------------------------------------------------------
 
-    fn receive(&mut self, ctx: &mut Ctx, timeout: Duration) -> Option<Vec<u8>> {
-        if !self.online(ctx) {
+    fn receive(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        if !self.online() {
             return None;
         }
         self.rx.receive(timeout)
     }
 
     /// `ReceiveEnetAck`, `ReceiveDoIpAck`; an empty telegram stands for a gateway error
-    fn receive_ack(&mut self, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn receive_ack(&mut self) -> Option<Vec<u8>> {
         let timeout = self.ack_wait();
         let start = Instant::now();
         loop {
-            let tel = self.receive(ctx, timeout)?;
+            let tel = self.receive(timeout)?;
             if self.doip {
                 if tel.len() >= 8 && tel[2] == 0x80 && matches!(tel[3], 2 | 3) {
                     return Some(tel);
                 }
-                self.log_tel(ctx, &tel, "*** Ack expected");
+                self.log_tel(&tel, "*** Ack expected");
             } else {
                 if tel.len() >= 6 {
                     if matches!(tel[5], 0x02 | 0xFF) {
                         return Some(tel);
                     }
                     if tel[5] & 0xF0 == 0x40 {
-                        self.log_tel(ctx, &tel, "*** Gateway error");
+                        self.log_tel(&tel, "*** Gateway error");
                         return Some(Vec::new());
                     }
                 }
-                self.log_tel(ctx, &tel, "*** Ack or nack expected");
+                self.log_tel(&tel, "*** Ack or nack expected");
             }
             if start.elapsed() > timeout {
-                self.log(ctx, || "*** Ack timeout".into());
+                self.log(|| "*** Ack timeout".into());
                 return None;
             }
         }
@@ -903,23 +917,22 @@ impl EnetInterface {
     /// Runs one of the send functions, which return `Err` for exceptions of the original.
     fn send_retry(
         &mut self,
-        ctx: &mut Ctx,
         send: &[u8],
         name: &str,
-        f: fn(&mut Self, &mut Ctx, &[u8]) -> std::io::Result<ErrorCode>,
+        f: fn(&mut Self, &[u8]) -> std::io::Result<ErrorCode>,
     ) -> Result<ErrorCode> {
         for _ in 0..3 {
-            if !self.online(ctx) {
+            if !self.online() {
                 return Ok(IFH(3));
             }
-            match f(self, ctx, send) {
+            match f(self, send) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
-                    self.log(ctx, || format!("{name} exception: {e}"));
-                    if !self.reconnect(ctx)? {
+                    self.log(|| format!("{name} exception: {e}"));
+                    if !self.reconnect()? {
                         return Ok(IFH(3));
                     }
-                    self.log(ctx, || "Reconnected: retrying".into());
+                    self.log(|| "Reconnected: retrying".into());
                 }
             }
         }
@@ -927,7 +940,7 @@ impl EnetInterface {
     }
 
     /// `SendEnetData`
-    fn send_hsfz(&mut self, ctx: &mut Ctx, send: &[u8]) -> std::io::Result<ErrorCode> {
+    fn send_hsfz(&mut self, send: &[u8]) -> std::io::Result<ErrorCode> {
         self.begin_send();
         let (target, source, data) =
             Self::split_request(send).ok_or_else(|| std::io::Error::other("Invalid telegram"))?;
@@ -940,54 +953,54 @@ impl EnetInterface {
         tel.extend([0x00, 0x01, source, target]);
         tel.extend(data);
         self.write(&tel)?;
-        let mut ack = self.receive_ack(ctx);
+        let mut ack = self.receive_ack();
         if ack.is_none() {
-            self.log(ctx, || "*** No ack received".into());
-            if !self.reconnect(ctx).map_err(std::io::Error::other)? {
+            self.log(|| "*** No ack received".into());
+            if !self.try_reconnect()? {
                 return Ok(IFH(3));
             }
-            self.log(ctx, || "Reconnected: resending".into());
-            ack = self.resend(ctx, &tel)?;
+            self.log(|| "Reconnected: resending".into());
+            ack = self.resend(&tel)?;
         }
         if ack.as_ref().is_some_and(|a| a.is_empty()) {
-            self.log_tel(ctx, &[], "*** Gateway error received");
+            self.log_tel(&[], "*** Gateway error received");
             return Ok(IFH(9));
         }
         if ack.as_ref().is_some_and(|a| a.len() == 6 && a[5] == 0xFF) {
-            self.log(ctx, || "Nack received: resending".into());
-            ack = self.resend(ctx, &tel)?;
+            self.log(|| "Nack received: resending".into());
+            ack = self.resend(&tel)?;
         }
         let Some(mut ack) = ack else {
             return Ok(IFH(3));
         };
         if ack.len() < 6 || ack.len() > tel.len() || ack.len() > 13 || ack[5] != 0x02 {
-            self.log_tel(ctx, &ack, "*** Ack frame invalid");
+            self.log_tel(&ack, "*** Ack frame invalid");
             return Ok(IFH(3));
         }
         (ack[4], ack[5]) = (tel[4], tel[5]);
         if ack[4..] != tel[4..ack.len()] {
-            self.log_tel(ctx, &ack, "*** Ack data not matching");
+            self.log_tel(&ack, "*** Ack data not matching");
             return Ok(IFH(3));
         }
         Ok(ErrorCode::NONE)
     }
 
-    fn resend(&mut self, ctx: &mut Ctx, tel: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    fn resend(&mut self, tel: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         self.write(tel)?;
-        let ack = self.receive_ack(ctx);
+        let ack = self.receive_ack();
         if ack.is_none() {
-            self.log(ctx, || "*** No resend ack received".into());
+            self.log(|| "*** No resend ack received".into());
         }
         Ok(ack)
     }
 
     /// `SendDoIpData`
-    fn send_doip(&mut self, ctx: &mut Ctx, send: &[u8]) -> std::io::Result<ErrorCode> {
+    fn send_doip(&mut self, send: &[u8]) -> std::io::Result<ErrorCode> {
         self.begin_send();
         let none = self.rx.lock().routing == Routing::None;
         if none {
-            self.log(ctx, || "Routing activation required".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
+            self.log(|| "Routing activation required".into());
+            if !self.activate_routing() && !self.try_reconnect()? {
                 return Ok(IFH(3));
             }
         }
@@ -1004,27 +1017,27 @@ impl EnetInterface {
         tel.extend([0, target]);
         tel.extend(data);
         self.write(&tel)?;
-        let mut ack = self.receive_ack(ctx);
+        let mut ack = self.receive_ack();
         if ack.is_none() {
-            self.log(ctx, || "*** No ack received".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
+            self.log(|| "*** No ack received".into());
+            if !self.activate_routing() && !self.try_reconnect()? {
                 return Ok(IFH(3));
             }
-            self.log(ctx, || "Reconnected: resending".into());
-            ack = self.resend(ctx, &tel)?;
+            self.log(|| "Reconnected: resending".into());
+            ack = self.resend(&tel)?;
         }
         if let Some(a) = ack.as_ref().filter(|a| a[3] == 0x03) {
             if a.len() < 13 || a[12] != 0 {
-                self.log(ctx, || "Nack received: aborting".into());
-                self.disconnect_net(ctx, true);
+                self.log(|| "Nack received: aborting".into());
+                self.disconnect_net(true);
                 self.reconnect_required = true;
                 return Ok(IFH(3));
             }
-            self.log(ctx, || "Nack received: resending".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
+            self.log(|| "Nack received: resending".into());
+            if !self.activate_routing() && !self.try_reconnect()? {
                 return Ok(IFH(3));
             }
-            ack = self.resend(ctx, &tel)?;
+            ack = self.resend(&tel)?;
         }
         let Some(ack) = ack else { return Ok(IFH(3)) };
         let problem = if ack[3] != 0x02 {
@@ -1039,20 +1052,20 @@ impl EnetInterface {
         } else {
             return Ok(ErrorCode::NONE);
         };
-        self.log_tel(ctx, &ack, problem);
+        self.log_tel(&ack, problem);
         Ok(IFH(3))
     }
 
     /// `ReceiveEnetData`, `ReceiveDoIpData`: the answer as BMW-FAST telegram with checksum
-    fn receive_data(&mut self, ctx: &mut Ctx, timeout: Duration) -> Option<Vec<u8>> {
-        let tel = self.receive(ctx, timeout)?;
+    fn receive_data(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let tel = self.receive(timeout)?;
         let (header, source, len) = if self.doip {
             if tel.len() < 8 {
                 return None;
             }
             let kind = u16::from_be_bytes([tel[2], tel[3]]);
             if kind != 0x8001 {
-                self.log(ctx, || format!("*** Invalid data payload type: {kind:04X}"));
+                self.log(|| format!("*** Invalid data payload type: {kind:04X}"));
                 return None;
             }
             (
@@ -1065,9 +1078,7 @@ impl EnetInterface {
                 return None;
             }
             if tel[5] != 0x01 {
-                self.log(ctx, || {
-                    format!("*** Invalid data telegram type: {:02X}", tel[5])
-                });
+                self.log(|| format!("*** Invalid data telegram type: {:02X}", tel[5]));
                 return None;
             }
             (
@@ -1077,7 +1088,7 @@ impl EnetInterface {
             )
         };
         if len < 1 || len as usize + header > tel.len() || len > 0xFFFF {
-            self.log(ctx, || format!("*** Invalid data length: {len}"));
+            self.log(|| format!("*** Invalid data length: {len}"));
             return None;
         }
         let n = len as usize;
@@ -1093,19 +1104,15 @@ impl EnetInterface {
     }
 
     /// `TransKwp2000`
-    fn transmit_once(
-        &mut self,
-        ctx: &mut Ctx,
-        send: &[u8],
-    ) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
+    fn transmit_once(&mut self, send: &[u8]) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
         if !send.is_empty() {
             self.nr78.clear();
             let tel = &send[..bmw_fast_len(send)?];
-            self.log_tel(ctx, tel, "Send");
+            self.log_tel(tel, "Send");
             let code = if self.doip {
-                self.send_retry(ctx, send, "SendDoIpData", Self::send_doip)?
+                self.send_retry(send, "SendDoIpData", Self::send_doip)?
             } else {
-                self.send_retry(ctx, send, "SendEnetData", Self::send_hsfz)?
+                self.send_retry(send, "SendEnetData", Self::send_hsfz)?
             };
             if code != ErrorCode::NONE {
                 let text = if code == IFH(9) {
@@ -1113,7 +1120,7 @@ impl EnetInterface {
                 } else {
                     "*** Sending failed"
                 };
-                self.log(ctx, || text.into());
+                self.log(|| text.into());
                 return Ok(Err(code));
             }
         }
@@ -1129,16 +1136,15 @@ impl EnetInterface {
             } else {
                 self.set.add_timeout
             });
-            let Some(tel) = self.receive_data(ctx, Duration::from_millis(timeout.max(0) as u64))
-            else {
-                self.log(ctx, || "*** No data received".into());
+            let Some(tel) = self.receive_data(Duration::from_millis(timeout.max(0) as u64)) else {
+                self.log(|| "*** No data received".into());
                 if self.doip {
                     // request new routing activation
                     self.rx.lock().routing = Routing::None;
                 }
                 return Ok(Err(IFH(9)));
             };
-            self.log_tel(ctx, &tel, "Resp");
+            self.log_tel(&tel, "Resp");
             let at = match (tel[0] & 0x3F, tel[3]) {
                 (0, 0) => 6,
                 (0, _) => 4,
@@ -1146,7 +1152,7 @@ impl EnetInterface {
             };
             let data = &tel[at..tel.len() - 1];
             let pending = data.len() == 3 && data[0] == 0x7F && data[2] == 0x78;
-            self.update_nr78(ctx, tel[2], pending);
+            self.update_nr78(tel[2], pending);
             // a final answer ends the reception, even if other control units are still pending
             if !pending || self.nr78.is_empty() {
                 return Ok(Ok(tel));
@@ -1155,7 +1161,7 @@ impl EnetInterface {
     }
 
     /// `Nr78DictAdd`, `Nr78DictRemove`
-    fn update_nr78(&mut self, ctx: &mut Ctx, addr: u8, pending: bool) {
+    fn update_nr78(&mut self, addr: u8, pending: bool) {
         let known = self
             .nr78
             .iter()
@@ -1174,27 +1180,24 @@ impl EnetInterface {
             (false, Some(_)) => format!("NR78({addr:02X}) removed"),
             (false, None) => return,
         };
-        self.log(ctx, || text);
+        self.log(|| text);
     }
 
     /// `ObdTrans`
-    fn transmit(
-        &mut self,
-        ctx: &mut Ctx,
-        send: &[u8],
-    ) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
-        if !self.online(ctx) {
+    fn transmit(&mut self, send: &[u8]) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
+        if !self.online() {
             return Ok(Err(IFH(19)));
         }
         if !self.bmw_fast {
             return Ok(Err(IFH(3)));
         }
-        let retry = ctx
-            .config("RetryComm")
-            .is_none_or(|v| string_to_value(v).0 != 0);
-        let mut left = if retry { self.repeats } else { 0 };
+        let mut left = if self.session.live.no_retries {
+            0
+        } else {
+            self.repeats
+        };
         loop {
-            let r = self.transmit_once(ctx, send)?;
+            let r = self.transmit_once(send)?;
             if r.is_ok() || r == Err(IFH(3)) || send.is_empty() || left == 0 {
                 return Ok(r);
             }
@@ -1204,7 +1207,7 @@ impl EnetInterface {
 
     /// `ReadIgnitionControlState`.  The original closes the control connection two seconds after its
     /// last use, here it is replaced when it is used again later than that.
-    fn read_ignition(&mut self, ctx: &mut Ctx) -> Option<bool> {
+    fn read_ignition(&mut self) -> Option<bool> {
         if self
             .control
             .as_ref()
@@ -1219,11 +1222,11 @@ impl EnetInterface {
             } else {
                 self.set.control_port
             };
-            self.log(ctx, || format!("TcpControlConnect: '{}':{port}", host.ip));
+            self.log(|| format!("TcpControlConnect: '{}':{port}", host.ip));
             match self.open_tcp(host.ip, port) {
                 Ok(s) => self.control = Some((s, Instant::now())),
                 Err(e) => {
-                    self.log(ctx, || format!("TcpControlConnect exception: {e}"));
+                    self.log(|| format!("TcpControlConnect exception: {e}"));
                     return None;
                 }
             }
@@ -1239,23 +1242,20 @@ impl EnetInterface {
     }
 
     /// Values of EDIABAS.INI, used if the configuration does not contain an address
-    fn read_ini(&mut self, ctx: &mut Ctx) {
-        let Some(path) = ctx.ini_file.clone() else {
-            return;
-        };
-        ctx.log(LogLevel::Ifh, || {
-            format!("Using ENET ini file at: '{path}'")
-        });
-        let Ok(ini) = IniFile::load(&path) else {
+    fn read_ini(&mut self, path: &str) {
+        self.session
+            .log
+            .ifh(|| format!("Using ENET ini file at: '{path}'"));
+        let Ok(ini) = IniFile::load(path) else {
             return;
         };
         let get = |s: &str, k: &str| ini.get(s, k).filter(|v| !v.is_empty()).map(String::from);
         let Some(host) = get("XEthernet", "RemoteHost").filter(|h| Self::is_ipv4(h)) else {
             return;
         };
-        ctx.log(LogLevel::Ifh, || {
-            format!("Using remote host from ini file: '{host}'")
-        });
+        self.session
+            .log
+            .ifh(|| format!("Using remote host from ini file: '{host}'"));
         self.set.remote_host = host;
         for (section, key, name, target) in [
             (
@@ -1281,19 +1281,21 @@ impl EnetInterface {
             if let Some(v) = get(section, key) {
                 *target = string_to_value(&v).0 as i32;
                 let v = *target;
-                ctx.log(LogLevel::Ifh, || format!("Using {name} from ini file: {v}"));
+                self.session
+                    .log
+                    .ifh(|| format!("Using {name} from ini file: {v}"));
             }
         }
         if let Some(v) = get("SSL", "SecurityPath") {
-            ctx.log(LogLevel::Ifh, || {
-                format!("Using DoIpSslSecurityPath from ini file: '{v}'")
-            });
+            self.session
+                .log
+                .ifh(|| format!("Using DoIpSslSecurityPath from ini file: '{v}'"));
             self.set.paths.trusted = v;
         }
         if let Some(v) = get("XEthernet", "VehicleProtocol") {
-            ctx.log(LogLevel::Ifh, || {
-                format!("Using vehicle protocol from ini file: '{v}'")
-            });
+            self.session
+                .log
+                .ifh(|| format!("Using vehicle protocol from ini file: '{v}'"));
             self.set.vehicle_protocol = v;
         }
     }
@@ -1361,6 +1363,9 @@ impl Default for EnetInterface {
 }
 
 impl EdInterface for EnetInterface {
+    fn session(&mut self) -> &mut Session {
+        &mut self.session
+    }
     fn sim(&self) -> &Simulation {
         &self.sim
     }
@@ -1390,13 +1395,14 @@ impl EdInterface for EnetInterface {
         }
     }
 
-    fn configure(&mut self, ctx: &mut Ctx) {
+    fn configure(&mut self, config: &Ctx, session: Session) {
+        self.session = session;
         let rplus = self.rplus.as_ref().is_some_and(|r| !r.is_empty());
         let get = |names: &[&str]| {
             names
                 .iter()
                 .rev()
-                .find_map(|n| ctx.config(n).filter(|v| !v.is_empty()))
+                .find_map(|n| config.config(n).filter(|v| !v.is_empty()))
                 .map(String::from)
         };
         let number = |names: &[&str]| get(names).map(|v| string_to_value(&v).0 as i32);
@@ -1495,63 +1501,63 @@ impl EdInterface for EnetInterface {
                 *target = v;
             }
         }
-        if !rplus && !Self::is_ipv4(&self.set.remote_host) {
-            self.read_ini(ctx);
+        if let Some(ini) = &config.ini_file {
+            if !rplus && !Self::is_ipv4(&self.set.remote_host) {
+                self.read_ini(ini);
+            }
         }
         self.set.connect_timeout = self.set.connect_timeout.max(1000);
         if self.is_ssl() && self.set.paths.select.is_empty() {
             // creates the key, so that a certificate can be issued for it before the first connection
             let path = &self.set.paths.certificates;
-            if s29::machine_key(path, &mut |t| ctx.log(LogLevel::Ifh, || t)).is_none() {
-                ctx.log(LogLevel::Ifh, || {
-                    format!("S29 certificate generation failed path: '{path}'")
-                });
+            if s29::machine_key(path, &mut |t| self.session.log.ifh(|| t)).is_none() {
+                self.session
+                    .log
+                    .ifh(|| format!("S29 certificate generation failed path: '{path}'"));
             }
         }
     }
 
-    fn connect(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn connect(&mut self) -> Result<()> {
         self.repeats = 0;
         self.par = None;
         self.answer_len = [0; 2];
         let kind = self.interface_type().to_string();
-        self.sim.load_interface(ctx, &kind);
-        if Simulation::active(ctx) {
-            return Ok(true);
+        self.sim.load_interface(&mut self.session, &kind);
+        if self.simulated() {
+            return Ok(());
         }
         // a failed connection is not an error yet, the first transmission raises it
-        self.connect_net(ctx, false)
+        self.connect_net(false).map(drop)
     }
 
-    fn disconnect(&mut self, ctx: &mut Ctx) -> Result<bool> {
+    fn disconnect(&mut self) -> Result<()> {
         self.sim.unload_interface();
-        if !Simulation::active(ctx) {
-            self.disconnect_net(ctx, false);
+        if !self.simulated() {
+            self.disconnect_net(false);
         }
-        Ok(true)
+        Ok(())
     }
 
-    fn reset(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        self.set_comm_parameter(ctx, None)?;
-        Ok(true)
+    fn reset(&mut self) -> Result<()> {
+        self.set_comm_parameter(None)
     }
 
-    fn boot(&mut self, ctx: &mut Ctx) -> Result<bool> {
-        self.set_comm_parameter(ctx, None)?;
-        Ok(true)
+    fn boot(&mut self) -> Result<()> {
+        self.set_comm_parameter(None)
     }
 
-    fn connected(&self, ctx: &Ctx) -> bool {
-        if Simulation::active(ctx) {
+    fn connected(&self) -> bool {
+        if self.simulated() {
             self.sim.connected
         } else {
             self.is_connected()
         }
     }
 
-    fn transmit_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
         if self.par.is_none() {
-            ctx.log(LogLevel::Info, || {
+            self.session.log.write(LogLevel::Info, || {
                 "TransmitData with default CommParameter".into()
             });
             self.bmw_fast = true;
@@ -1561,55 +1567,40 @@ impl EdInterface for EnetInterface {
                 retry_nr78: 2,
             };
         }
-        if Simulation::active(ctx) {
+        if self.simulated() {
+            let addr = SimAddr::default();
             let r = self
                 .sim
-                .transmit(ctx, send, SimAddr::default(), self.bmw_fast)?;
-            if r.is_none() {
-                ctx.set_error(IFH(9))?;
-            }
-            return Ok(r);
+                .transmit(&self.session.log, send, addr, self.bmw_fast)?;
+            return Ok(r.ok_or(IFH(9))?);
         }
-        self.online(ctx);
-        if self.reconnect_required {
-            self.disconnect_net(ctx, true);
-            if !self.connect_net(ctx, true)? {
-                self.reconnect_required = true;
-                ctx.set_error(IFH(3))?;
-                return Ok(None);
-            }
+        self.ensure_connection()?;
+        let r = self.transmit(send)?;
+        if r == Err(IFH(3)) {
+            self.reconnect_required = true;
         }
-        match self.transmit(ctx, send)? {
-            Ok(r) => Ok(Some(r)),
-            Err(e) => {
-                if e == IFH(3) {
-                    self.reconnect_required = true;
-                }
-                ctx.set_error(e)?;
-                Ok(None)
-            }
-        }
+        Ok(r?)
     }
 
-    fn transmit_frequent(&mut self, _ctx: &mut Ctx, _send: &[u8]) -> Result<bool> {
-        Ok(true)
+    fn transmit_frequent(&mut self, _send: &[u8]) -> Result<()> {
+        Ok(())
     }
 
-    fn receive_frequent(&mut self, _ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        Ok(Some(Vec::new()))
+    fn receive_frequent(&mut self) -> Result<Vec<u8>> {
+        Ok(Vec::new())
     }
 
-    fn stop_frequent(&mut self, _ctx: &mut Ctx) -> Result<bool> {
-        Ok(true)
+    fn stop_frequent(&mut self) -> Result<()> {
+        Ok(())
     }
 
-    fn raw_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>> {
-        ctx.log_data(LogLevel::Ifh, send, "Send Raw");
-        Ok(Some(Vec::new()))
+    fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
+        self.session.log.data(send, "Send Raw");
+        Ok(Vec::new())
     }
 
-    fn transmit_cancel(&mut self, ctx: &mut Ctx, cancel: bool) {
-        if !Simulation::active(ctx) {
+    fn transmit_cancel(&mut self, cancel: bool) {
+        if !self.simulated() {
             self.rx.cancel.store(cancel, Ordering::Relaxed);
         }
     }
@@ -1618,7 +1609,7 @@ impl EdInterface for EnetInterface {
         self.repeats = repeats;
     }
 
-    fn set_comm_parameter(&mut self, ctx: &mut Ctx, par: Option<Vec<u32>>) -> Result<()> {
+    fn set_comm_parameter(&mut self, par: Option<Vec<u32>>) -> Result<()> {
         self.par = par;
         self.answer_len = [0; 2];
         self.bmw_fast = false;
@@ -1628,9 +1619,9 @@ impl EdInterface for EnetInterface {
             return Ok(());
         };
         if p.is_empty() {
-            return ctx.set_error(IFH(41));
+            return Err(IFH(41).into());
         }
-        log_words(ctx, &p, || {
+        log_words(&self.session.log, &p, || {
             format!(
                 "{} CommParameter Host={}, Tester=0x{:02X}, DiagPort={}, ControlPort={}",
                 self.interface_name(),
@@ -1648,15 +1639,15 @@ impl EdInterface for EnetInterface {
         self.timing = match p[0] {
             0x010F if p.len() >= 7 => at(2, 6, 5),
             0x0110 if p.len() >= 30 => at(7, 9, 10),
-            _ => return ctx.set_error(IFH(41)),
+            _ => return Err(IFH(41).into()),
         };
         self.bmw_fast = true;
         Ok(())
     }
 
-    fn set_comm_answer_len(&mut self, ctx: &mut Ctx, len: &[i16]) -> Result<()> {
-        update_answer_len(ctx, &mut self.answer_len, len);
-        Ok(())
+    fn set_comm_answer_len(&mut self, len: [i16; 2]) {
+        self.answer_len = len;
+        log_answer_len(&self.session.log, len);
     }
 
     fn interface_type(&self) -> &str {
@@ -1671,66 +1662,44 @@ impl EdInterface for EnetInterface {
             .map_or("ENET".into(), |s| format!("RPLUS:{s}"))
     }
 
-    fn key_bytes(&mut self, _ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        Ok(Some(Vec::new()))
+    fn key_bytes(&mut self) -> Result<Vec<u8>> {
+        Ok(Vec::new())
     }
 
-    fn state(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
-        if !self.connected(ctx) {
-            ctx.set_error(IFH(56))?;
-            return Ok(None);
-        }
-        Ok(Some(Vec::new()))
+    fn state(&mut self) -> Result<Vec<u8>> {
+        self.check_connected()?;
+        Ok(Vec::new())
     }
 
-    fn loop_test(&mut self, ctx: &mut Ctx) -> Result<u32> {
-        ctx.log(LogLevel::Ifh, || "Loop test".into());
-        if !self.connected(ctx) {
-            ctx.set_error(IFH(56))?;
-        }
-        Ok(0)
+    fn loop_test(&mut self) -> Result<bool> {
+        self.session.log.ifh(|| "Loop test".into());
+        self.check_connected()?;
+        Ok(false)
     }
 
-    fn battery_voltage(&mut self, ctx: &mut Ctx) -> Result<i64> {
-        ctx.log(LogLevel::Ifh, || "Read battery voltage".into());
-        if Simulation::active(ctx) {
-            return self.sim.ubat(ctx);
+    fn battery_voltage(&mut self) -> Result<i32> {
+        self.session.log.ifh(|| "Read battery voltage".into());
+        if self.simulated() {
+            return self.sim.ubat();
         }
-        if !self.connected(ctx) {
-            ctx.set_error(IFH(56))?;
-            return Ok(NO_VOLTAGE);
-        }
-        Ok(self.set.battery as i64)
+        self.check_connected()?;
+        Ok(self.set.battery)
     }
 
-    fn ignition_voltage(&mut self, ctx: &mut Ctx) -> Result<i64> {
-        ctx.log(LogLevel::Ifh, || "Read ignition voltage".into());
-        if Simulation::active(ctx) {
-            return self.sim.ignition(ctx);
+    fn ignition_voltage(&mut self) -> Result<i32> {
+        self.session.log.ifh(|| "Read ignition voltage".into());
+        if self.simulated() {
+            return self.sim.ignition();
         }
-        self.online(ctx);
-        if self.reconnect_required {
-            self.disconnect_net(ctx, true);
-            if !self.connect_net(ctx, true)? {
-                self.reconnect_required = true;
-                ctx.set_error(IFH(3))?;
-                return Ok(NO_VOLTAGE);
-            }
-        }
-        if !self.connected(ctx) {
-            ctx.set_error(IFH(56))?;
-            return Ok(NO_VOLTAGE);
-        }
-        match self.read_ignition(ctx) {
-            Some(on) => Ok(if on { self.set.ignition as i64 } else { 0 }),
-            None => {
-                ctx.set_error(IFH(3))?;
-                Ok(NO_VOLTAGE)
-            }
+        self.ensure_connection()?;
+        self.check_connected()?;
+        match self.read_ignition() {
+            Some(on) => Ok(if on { self.set.ignition } else { 0 }),
+            None => Err(IFH(3).into()),
         }
     }
 
-    fn get_port(&mut self, _index: u32) -> i64 {
+    fn get_port(&mut self, _index: u32) -> u32 {
         0x0301
     }
 }

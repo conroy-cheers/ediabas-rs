@@ -4,13 +4,14 @@
 
 use crate::dotnet::{eq_ignore_case, upper};
 use crate::env::Environment;
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{ErrorCode, ProgramError};
 use crate::format::string_to_value;
 use crate::names;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,39 +24,31 @@ pub enum LogLevel {
     Info = 3,
 }
 
-/// Insertion order matters: `eerr` raises the first match.
-pub(crate) const TRAP_BITS: [(ErrorCode, i32); 23] = [
-    (ErrorCode::bip(2), 2),
-    (ErrorCode::bip(6), 6),
-    (ErrorCode::bip(9), 9),
-    (ErrorCode::bip(10), 10),
-    (ErrorCode::ifh(1), 11),
-    (ErrorCode::ifh(2), 12),
-    (ErrorCode::ifh(3), 13),
-    (ErrorCode::ifh(4), 14),
-    (ErrorCode::ifh(5), 15),
-    (ErrorCode::ifh(6), 16),
-    (ErrorCode::ifh(7), 17),
-    (ErrorCode::ifh(8), 18),
-    (ErrorCode::ifh(9), 19),
-    (ErrorCode::ifh(10), 20),
-    (ErrorCode::ifh(11), 21),
-    (ErrorCode::ifh(12), 22),
-    (ErrorCode::ifh(13), 23),
-    (ErrorCode::ifh(14), 24),
-    (ErrorCode::ifh(15), 25),
-    (ErrorCode::ifh(16), 26),
-    (ErrorCode::bip(11), 8),
-    (ErrorCode::ifh(69), 28),
-    (ErrorCode::ifh(74), 29),
-];
-
-type ErrorFn = Box<dyn FnMut(ErrorCode) + Send>;
-
 #[derive(Clone, Debug)]
 pub(crate) struct VariantInfo {
     pub variant: String,
     pub family: String,
+}
+
+/// Settings that an interface looks at while it is in use
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Live {
+    /// `RetryComm=0`
+    pub no_retries: bool,
+    /// `ObdKeepConnectionOpen`; `None` before the end of the process (`EdiabasUnload`)
+    pub keep_open: Option<i32>,
+    simulation_path: Option<String>,
+    /// `SimulationInterfaces`
+    pub simulation_interfaces: String,
+    pub sgbd_name: String,
+}
+
+impl Live {
+    /// Directory with the simulation files; `None` if a vehicle is used
+    pub fn simulation(&self) -> Option<&str> {
+        let path = self.simulation_path.as_deref()?;
+        Path::new(path).is_dir().then_some(path)
+    }
 }
 
 pub struct Ctx {
@@ -72,14 +65,11 @@ pub struct Ctx {
     /// `SgbdFileName`
     pub(crate) sgbd_name: String,
 
-    pub(crate) job_std_exit: bool,
     pub(crate) close_sgbd: bool,
     pub(crate) resolve_last: String,
     pub(crate) group_mapping: HashMap<String, VariantInfo>,
-    pub(crate) trap_bit: i32,
-    pub(crate) trap_mask: u32,
-    pub(crate) error_last: ErrorCode,
-    pub(crate) error_raised: Option<ErrorFn>,
+    /// [`Live`] has changed since it was read
+    pub(crate) live_changed: bool,
     trace: Log,
 }
 
@@ -97,14 +87,10 @@ impl Ctx {
             unloading: false,
             sgbd_name: String::new(),
 
-            job_std_exit: false,
             close_sgbd: false,
             resolve_last: String::new(),
             group_mapping: HashMap::new(),
-            trap_bit: -1,
-            trap_mask: 0,
-            error_last: ErrorCode::NONE,
-            error_raised: None,
+            live_changed: true,
             trace: Log::new(env),
         }
     }
@@ -133,16 +119,26 @@ impl Ctx {
     }
 
     /// `SetConfigProperty`
-    pub fn set_config(&mut self, name: &str, value: Option<&str>) -> Result<()> {
-        self.change_config(name, value, false)
+    pub fn set_config(&mut self, name: &str, value: Option<&str>) {
+        // only a job can fail
+        let _ = self.change_config(name, value, false);
     }
 
     /// A program changes a setting.  Settings that select files are stored, but have no effect.
-    pub(crate) fn set_config_from_job(&mut self, name: &str, value: &str) -> Result<()> {
+    pub(crate) fn set_config_from_job(
+        &mut self,
+        name: &str,
+        value: &str,
+    ) -> Result<(), ProgramError> {
         self.change_config(name, Some(value), true)
     }
 
-    fn change_config(&mut self, name: &str, value: Option<&str>, in_job: bool) -> Result<()> {
+    fn change_config(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        in_job: bool,
+    ) -> Result<(), ProgramError> {
         let key = upper(name);
         const LOCKED: [&str; 7] = [
             "APITRACE",
@@ -170,16 +166,10 @@ impl Ctx {
         self.trace
             .configure(&key, self.config.get(&key).cloned().flatten());
         if in_job && ["ECUPATH", "SIMULATION", "SIMULATIONPATH"].contains(&key.as_str()) {
-            return Err(Error::arg(
-                "JobRunning",
-                "SetConfigProperty: Job is running",
-            ));
+            return Err(ProgramError::SettingLocked);
         }
-        let number = || {
-            value
-                .map(|v| string_to_value(v).0)
-                .ok_or_else(Error::null_ref)
-        };
+        self.live_changed = true;
+        let number = || value.map_or(0, |v| string_to_value(v).0);
         match key.as_str() {
             "ECUPATH" => {
                 let path = match value {
@@ -193,7 +183,7 @@ impl Ctx {
                 }
             }
             "SIMULATION" => {
-                let on = number()? != 0;
+                let on = number() != 0;
                 if self.simulation != on {
                     self.simulation = on;
                     self.close_sgbd = true;
@@ -211,7 +201,7 @@ impl Ctx {
                 }
             }
             "EDIABASUNLOAD" => {
-                if number()? != 0 {
+                if number() != 0 {
                     self.unloading = true;
                 }
             }
@@ -231,35 +221,21 @@ impl Ctx {
         self.group_mapping.clear();
     }
 
-    // ---- errors ------------------------------------------------------------------------------
-
-    /// `SetError`: records the trap bit and raises unless the error is masked.
-    pub fn set_error(&mut self, error: ErrorCode) -> Result<()> {
-        self.log(LogLevel::Error, || format!("SetError: {error}"));
-        if error == ErrorCode::NONE {
-            self.trap_bit = -1;
-            return Ok(());
+    /// Settings with an effect on an interface that is already in use
+    pub(crate) fn live(&mut self) -> Live {
+        self.live_changed = false;
+        let number = |n: &str| self.config(n).map(|v| string_to_value(v).0);
+        Live {
+            no_retries: number("RetryComm") == Some(0),
+            keep_open: (!self.unloading)
+                .then(|| number("ObdKeepConnectionOpen").unwrap_or(0) as i32),
+            simulation_path: self
+                .simulation_path
+                .clone()
+                .filter(|p| self.simulation && !p.is_empty()),
+            simulation_interfaces: self.config("SimulationInterfaces").unwrap_or("").into(),
+            sgbd_name: self.sgbd_name.clone(),
         }
-        self.trap_bit = TRAP_BITS.iter().find(|t| t.0 == error).map_or(0, |t| t.1);
-        self.resolve_last.clear();
-        if 1u32 << self.trap_bit & !self.trap_mask != 0 {
-            return self.raise_error(error);
-        }
-        Ok(())
-    }
-
-    /// `RaiseError`: always fails.
-    pub fn raise_error<T>(&mut self, error: ErrorCode) -> Result<T> {
-        let code = if self.job_std_exit {
-            ErrorCode::sys(18)
-        } else {
-            error
-        };
-        self.error_last = code;
-        if let Some(f) = &mut self.error_raised {
-            f(code);
-        }
-        Err(Error::Ediabas(code))
     }
 
     // ---- logging -----------------------------------------------------------------------------
@@ -328,6 +304,12 @@ struct LogFile {
     config: [Option<String>; LOG_KEYS.len()],
 }
 
+impl Default for Log {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
 impl Log {
     fn new(env: &Environment) -> Self {
         Log(Arc::new(LogShared {
@@ -372,6 +354,10 @@ impl Log {
 
     pub fn ifh(&self, message: impl FnOnce() -> String) {
         self.write(LogLevel::Ifh, message);
+    }
+
+    pub fn error(&self, error: ErrorCode) {
+        self.write(LogLevel::Error, || format!("SetError: {error}"));
     }
 
     pub fn text(&self, message: &str) {

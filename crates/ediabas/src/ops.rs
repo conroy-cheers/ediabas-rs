@@ -1,14 +1,13 @@
 //! Instruction decoding and the BEST/1 opcodes (`EdOperations.cs`).
 
-use crate::ctx::{LogLevel, TRAP_BITS};
+use crate::ctx::LogLevel;
 use crate::dotnet::{cp1252_encode, format_f64, len16, to_byte_hex, upper};
 use crate::ediabas::{Ediabas, UserFile};
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{ErrorCode, Fault, ProgramError};
 use crate::format::{
     hex_to_bytes, round_significant, string_to_float, string_to_value, value_to_bcd,
 };
 use crate::format::{ResultData, ResultType, Value};
-use crate::iface::NO_VOLTAGE;
 use crate::names::{combine, real_file_name, GRP_EXT, PRG_EXT};
 use crate::program::{Program, Seek};
 use crate::vm::{Machine, Mode, Operand, Part, Raw, Reg};
@@ -16,8 +15,11 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use ediabas_kernel::{self as alu, AluError, AluOp, BadLength, Cond, Flags};
 use std::time::Duration;
 
+type Result<T, E = Fault> = std::result::Result<T, E>;
+
 const BIP: fn(u32) -> ErrorCode = ErrorCode::bip;
 const NO_INTERFACE: ErrorCode = ErrorCode::ifh(56);
+const NO_SIGNAL: ErrorCode = ErrorCode::ifh(19);
 
 /// Mnemonics by opcode; `*` marks opcodes whose first argument is a pc relative address.
 const MNEMONICS: [&str; 0xB8] = [
@@ -45,34 +47,6 @@ const MNEMONICS: [&str; 0xB8] = [
 const UNSUPPORTED: [u8; 16] = [
     0x0C, 0x0D, 0x6F, 0x70, 0x78, 0x84, 0x85, 0x86, 0x8D, 0xA0, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4,
 ];
-
-/// Exception for a first operand that is no register, with the texts of the original
-fn invalid_type(op: u8) -> Error {
-    let text = match op {
-        0x54 => "OpStoken Invalid type",
-        0x3B => "OpFadd Invalid type",
-        0x55..=0x57 => "OpParl Invalid type",
-        0x53 => "OpSpaste: Invalid type",
-        0x90 => "OpStrlen:Invalid type",
-        0x9D => "Opy42flt: Invalid type",
-        0x6E => "OpXbat: Invalid type",
-        _ => "",
-    };
-    if !text.is_empty() {
-        return Error::arg("arg0", text);
-    }
-    let name = MNEMONICS[op as usize];
-    let (first, rest) = name.split_at(1);
-    let param = if matches!(op, 0x1F | 0x25) {
-        "arg0.opData1"
-    } else {
-        "arg0"
-    };
-    Error::arg(
-        param,
-        format_args!("Op{}{rest}: Invalid type", first.to_uppercase()),
-    )
-}
 
 /// A decoded instruction.
 pub(crate) struct Step {
@@ -130,7 +104,7 @@ impl Machine {
         pc += 2;
         let op = b[0];
         let Some(name) = MNEMONICS.get(op as usize) else {
-            return Err(Error::arg("opCodeVal", "executeJob: Opcode out of range"));
+            return Err(ProgramError::UnknownOpcode(op).into());
         };
         let mut a0 = Operand::decode(program, &mut pc, b[1] >> 4)?;
         let a1 = Operand::decode(program, &mut pc, b[1] & 15)?;
@@ -149,7 +123,7 @@ impl Ediabas {
     pub(crate) fn step(&mut self, s: Step) -> Result<()> {
         let name = MNEMONICS[s.op as usize].trim_start_matches('*');
         if UNSUPPORTED.contains(&s.op) {
-            return Err(Error::arg(name, "executeJob: Function not implemented"));
+            return Err(ProgramError::Unsupported(name).into());
         }
         self.trace_step('>', s.addr, name, &s)?;
         self.opcode(s.op, &s.a0, &s.a1)?;
@@ -161,8 +135,8 @@ impl Ediabas {
         if !self.ctx.log_cached(LogLevel::Info) {
             return Ok(());
         }
-        let t0 = self.vm.regs.op_text(&mut self.ctx, &s.a0)?;
-        let t1 = self.vm.regs.op_text(&mut self.ctx, &s.a1)?;
+        let t0 = self.vm.regs.op_text(&mut self.traps, &s.a0)?;
+        let t1 = self.vm.regs.op_text(&mut self.traps, &s.a1)?;
         let sep = |sep: &str, t: String| if t.is_empty() { t } else { format!("{sep}{t}") };
         let (t0, t1) = (sep(" ", t0), sep(", ", t1));
         self.ctx.log(LogLevel::Info, || {
@@ -174,41 +148,41 @@ impl Ediabas {
     // ---- operand shortcuts -----------------------------------------------------------------------
 
     fn val(&mut self, op: &Operand, len: u32) -> Result<u32> {
-        self.vm.regs.value(&mut self.ctx, op, Some(len))
+        self.vm.regs.value(&mut self.traps, op, Some(len))
     }
     /// `GetValueData()` without a length
     fn val0(&mut self, op: &Operand) -> Result<u32> {
-        self.vm.regs.value(&mut self.ctx, op, None)
+        self.vm.regs.value(&mut self.traps, op, None)
     }
     fn len(&mut self, op: &Operand) -> Result<u32> {
-        self.vm.regs.data_len(&mut self.ctx, op, false)
+        self.vm.regs.data_len(&mut self.traps, op, false)
     }
     fn text(&mut self, op: &Operand) -> Result<String> {
-        self.vm.regs.text(&mut self.ctx, op)
+        self.vm.regs.text(&mut self.traps, op)
     }
     fn bytes(&mut self, op: &Operand) -> Result<Vec<u8>> {
-        self.vm.regs.bytes(&mut self.ctx, op)
+        self.vm.regs.bytes(&mut self.traps, op)
     }
     fn float(&mut self, op: &Operand) -> Result<f64> {
-        self.vm.regs.float(&mut self.ctx, op)
+        self.vm.regs.float(&mut self.traps, op)
     }
     fn put(&mut self, op: &Operand, v: u32) -> Result<()> {
-        self.vm.regs.set_value(&mut self.ctx, op, v)
+        self.vm.regs.set_value(&mut self.traps, op, v)
     }
     fn put_float(&mut self, op: &Operand, v: f64) -> Result<()> {
-        self.vm.regs.set_raw(&mut self.ctx, op, Raw::Float(v), 1)
+        self.vm.regs.set_raw(&mut self.traps, op, Raw::Float(v), 1)
     }
     fn put_raw(&mut self, op: &Operand, v: Vec<u8>) -> Result<()> {
-        self.vm.regs.set_raw(&mut self.ctx, op, Raw::Bytes(v), 1)
+        self.vm.regs.set_raw(&mut self.traps, op, Raw::Bytes(v), 1)
     }
     fn put_bytes(&mut self, op: &Operand, v: Vec<u8>) -> Result<()> {
-        self.vm.regs.set_bytes(&mut self.ctx, op, v)
+        self.vm.regs.set_bytes(&mut self.traps, op, v)
     }
     fn put_text(&mut self, op: &Operand, v: &str) -> Result<()> {
-        self.vm.regs.set_text(&mut self.ctx, op, v)
+        self.vm.regs.set_text(&mut self.traps, op, v)
     }
     fn error(&mut self, e: ErrorCode) -> Result<()> {
-        self.ctx.set_error(e)
+        Ok(self.traps.report(e)?)
     }
     fn flags(&mut self) -> &mut Flags {
         &mut self.vm.regs.flags
@@ -228,7 +202,7 @@ impl Ediabas {
 
     /// Common length of both operands (`GetArgsValueLength`) and their values.
     fn pair(&mut self, a0: &Operand, a1: &Operand) -> Result<(u32, u32, u32)> {
-        let n = self.vm.regs.data_len(&mut self.ctx, a0, true)?;
+        let n = self.vm.regs.data_len(&mut self.traps, a0, true)?;
         Ok((n, self.val(a0, n)?, self.val(a1, n)?))
     }
 
@@ -247,7 +221,7 @@ impl Ediabas {
     }
 
     /// Length and value of the integer conversions: arrays count as one byte
-    fn conv(&mut self, a1: &Operand, name: &str) -> Result<(u32, u32)> {
+    fn conv(&mut self, a1: &Operand) -> Result<(u32, u32)> {
         let n = if a1.is_array() || a1.mode == Mode::None {
             1
         } else {
@@ -255,7 +229,7 @@ impl Ediabas {
         };
         let v = self.val(a1, n)?;
         if !matches!(n, 1 | 2 | 4) {
-            return Err(Error::arg("len", format_args!("{name}: Invalid length")));
+            return Err(ProgramError::OperandLength.into());
         }
         Ok((n, v))
     }
@@ -315,15 +289,12 @@ impl Ediabas {
     }
 
     /// Index of `spaste`/`serase`
-    fn edit_index(&self, a0: &Operand, name: &str) -> Result<(Reg, u32)> {
-        let r = a0.reg(name)?;
+    fn edit_index(&self, a0: &Operand) -> Result<(Reg, u32)> {
+        let r = a0.reg()?;
         match (a0.mode, a0.d2) {
             (Mode::IdxImm, Part::Imm(v)) => Ok((r, v)),
             (Mode::IdxReg, Part::Reg(i)) => Ok((r, self.vm.regs.int(i)?)),
-            _ => Err(Error::arg(
-                "arg0.AddrMode",
-                format_args!("{name}: Invalid mode"),
-            )),
+            _ => Err(ProgramError::OperandType.into()),
         }
     }
 
@@ -338,7 +309,7 @@ impl Ediabas {
 
     /// Is a connected interface available?  Otherwise IFH-0056 is raised.
     fn connected(&mut self) -> Result<bool> {
-        let ok = self.iface.as_ref().is_some_and(|i| i.connected(&self.ctx));
+        let ok = self.iface().is_some_and(|i| i.connected());
         if !ok {
             self.error(NO_INTERFACE)?;
         }
@@ -561,8 +532,8 @@ impl Ediabas {
     }
 
     /// `flt2y4`, `flt2y8`
-    fn flt2y(&mut self, a0: &Operand, a1: &Operand, n: u32, name: &str) -> Result<()> {
-        let r = a0.reg(name)?;
+    fn flt2y(&mut self, a0: &Operand, a1: &Operand, n: u32) -> Result<()> {
+        let r = a0.reg()?;
         let mut dest = self.vm.regs.array(r)?;
         let start = a0.d2.cast()?;
         if start.wrapping_add(n) > self.vm.regs.max() {
@@ -579,7 +550,7 @@ impl Ediabas {
             v.to_le_bytes().to_vec()
         };
         dest[start as usize..end].copy_from_slice(&b);
-        self.vm.regs.set_array(&mut self.ctx, r, &dest)
+        self.vm.regs.set_array(&mut self.traps, r, &dest)
     }
 
     fn fopen(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
@@ -629,21 +600,21 @@ impl Ediabas {
         } else {
             Vec::new()
         };
-        self.iface
-            .as_mut()
-            .map_or(Ok(()), |i| i.set_comm_parameter(&mut self.ctx, Some(par)))
+        self.call(|i| i.set_comm_parameter(Some(par))).map(drop)
     }
 
-    fn put_voltage(&mut self, a0: &Operand, v: i64) -> Result<()> {
-        if v != NO_VOLTAGE {
-            self.put(a0, v as u32)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn put_optional(&mut self, a0: &Operand, v: Option<Vec<u8>>) -> Result<()> {
+    /// Values with an error that the program handles itself leave the register alone.
+    fn put_received(&mut self, a0: &Operand, v: Result<Vec<u8>, ErrorCode>) -> Result<()> {
         v.map_or(Ok(()), |v| self.put_raw(a0, v))
+    }
+
+    /// Without a control signal at the plug the voltage counts as 0.
+    fn put_voltage(&mut self, a0: &Operand, v: Result<i32, ErrorCode>) -> Result<()> {
+        match v {
+            Ok(v) => self.put(a0, v as u32),
+            Err(NO_SIGNAL) => self.put(a0, 0),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Calls the opcode; most of them require a register as first operand.
@@ -682,13 +653,13 @@ impl Ediabas {
             (0xB6, 0xB7),
         ];
         if !NO_REGISTER_CHECK.iter().any(|r| (r.0..=r.1).contains(&op)) && !a0.is_reg()? {
-            return Err(invalid_type(op));
+            return Err(ProgramError::OperandType.into());
         }
         match op {
             // ---- data movement -----------------------------------------------------------------
             0x00 => self.op_move(a0, a1),
             0x01 => {
-                match a0.reg("OpClear")? {
+                match a0.reg()? {
                     Reg::Int(i) => i.write(&mut self.vm.regs.bytes, 0),
                     Reg::F(i) => self.vm.regs.floats[i as usize] = 0.0,
                     Reg::S(i) => {
@@ -711,14 +682,7 @@ impl Ediabas {
             }
             0x1F | 0x50 => {
                 if a0.is_array() {
-                    return Err(Error::arg(
-                        "arg0",
-                        if op == 0x50 {
-                            "OpAtsp: Invalid data type"
-                        } else {
-                            "OpPop: Invalid data type"
-                        },
-                    ));
+                    return Err(ProgramError::OperandType.into());
                 }
                 let n = self.len(a0)?;
                 if op == 0x1F {
@@ -737,7 +701,7 @@ impl Ediabas {
                             .stack
                             .len()
                             .checked_sub(i + 1)
-                            .ok_or_else(crate::iface::index_error)?;
+                            .ok_or(ProgramError::OutOfRange)?;
                         v = v << 8 | self.vm.stack[at] as u32;
                     }
                 }
@@ -782,20 +746,19 @@ impl Ediabas {
                 };
                 let out = match alu::alu(alu_op, self.vm.regs.flags, v0, v1, n) {
                     Ok(out) => out,
-                    Err(AluError::Division) => return self.ctx.raise_error(BIP(7)),
+                    Err(AluError::Division) => return Ok(self.traps.raise(BIP(7))?),
                     Err(AluError::BadLength) => {
                         // Not an integer operand.  The original computes and stores first, and the
                         // store (or the length check of `mult` and `asr`) is what fails.
                         match alu_op {
                             AluOp::Mult => {
-                                let e = Error::arg("len", "OpMult: Invalid length");
-                                return Err(Error::wrap("OpMult mult failure", e));
+                                return Err(ProgramError::OperandLength.into());
                             }
                             AluOp::Asr
                                 if alu::shift_right_arith(self.flags(), v0, v1 as i32, n)
                                     .is_err() =>
                             {
-                                return Err(Error::arg("len", "OpAsr: Invalid length"));
+                                return Err(ProgramError::OperandLength.into());
                             }
                             AluOp::Comp | AluOp::Test => {}
                             _ => self.put(a0, 0)?,
@@ -812,7 +775,7 @@ impl Ediabas {
                 self.vm.regs.flags = out.flags;
                 if let Some(v) = out.second {
                     if a1.is_reg()? {
-                        self.vm.regs.set_raw(&mut self.ctx, a1, Raw::Val(v), n)?;
+                        self.vm.regs.set_raw(&mut self.traps, a1, Raw::Val(v), n)?;
                     }
                 }
                 Ok(())
@@ -850,7 +813,7 @@ impl Ediabas {
                 let is_jnt = op == 0x48;
                 self.jump(
                     a0,
-                    alu::trap_detected(self.ctx.trap_bit, test, is_jnt) != is_jnt,
+                    alu::trap_detected(self.traps.bit, test, is_jnt) != is_jnt,
                 )
             }
             0x41 => {
@@ -894,7 +857,7 @@ impl Ediabas {
                 self.flags_from_operand(a0)
             }
             0x24 => {
-                let (r, start) = self.edit_index(a0, "OpSpaste")?;
+                let (r, start) = self.edit_index(a0)?;
                 let mut dest = self.vm.regs.array(r)?;
                 let src = self.bytes(a1)?;
                 if start >= self.vm.regs.max() {
@@ -906,12 +869,12 @@ impl Ediabas {
                     if dest.len() as u64 > self.vm.regs.max() as u64 {
                         return self.error(BIP(1));
                     }
-                    return self.vm.regs.set_array(&mut self.ctx, r, &dest);
+                    return self.vm.regs.set_array(&mut self.traps, r, &dest);
                 }
                 Ok(())
             }
             0x25 => {
-                let (r, start) = self.edit_index(a0, "OpSerase")?;
+                let (r, start) = self.edit_index(a0)?;
                 let b = self.vm.regs.array(r)?;
                 let end = start.wrapping_add(self.val0(a1)?);
                 let kept: Vec<u8> = (0u32..)
@@ -919,10 +882,10 @@ impl Ediabas {
                     .filter(|(i, _)| *i < start || *i >= end)
                     .map(|p| p.1)
                     .collect();
-                self.vm.regs.set_array(&mut self.ctx, r, &kept)
+                self.vm.regs.set_array(&mut self.traps, r, &kept)
             }
             0x51 => {
-                let r = a0.reg("OpSwap")?;
+                let r = a0.reg()?;
                 self.vm.regs.buffer(r)?;
                 let (start, n) = (a0.d2.cast()?, a0.d3.cast()?);
                 if start.wrapping_add(n) > self.vm.regs.max() {
@@ -963,9 +926,7 @@ impl Ediabas {
                 if n as u64 + len16(&s2) as u64 > max as u64 {
                     let keep = max.wrapping_sub(n) as i32;
                     if keep < 0 {
-                        return Err(Error::msg(format!(
-                            "length ('{keep}') must be a non-negative value. (Parameter 'length')\nActual value was {keep}."
-                        )));
+                        return Err(ProgramError::OutOfRange.into());
                     }
                     s2 = s2.chars().take(keep as usize).collect();
                 }
@@ -1008,7 +969,7 @@ impl Ediabas {
                         .config_for_sgbd("CompatMode")
                         .map_or(0, |c| string_to_value(c).0);
                     if compat as i32 == 0 {
-                        return self.ctx.raise_error(BIP(11));
+                        return Ok(self.traps.raise(BIP(11))?);
                     }
                 }
                 self.put_float(a0, v)
@@ -1039,16 +1000,16 @@ impl Ediabas {
                     1 => v as i8 as f64,
                     2 => v as i16 as f64,
                     4 => v as i32 as f64,
-                    _ => return Err(Error::arg("len", "OpFix2flt: Invalid length")),
+                    _ => return Err(ProgramError::OperandLength.into()),
                 };
                 self.put_float(a0, v)
             }
             0x79 => {
-                let (n, v) = self.conv(a1, "OpFix2hex")?;
+                let (n, v) = self.conv(a1)?;
                 self.put_text(a0, &format!("0x{v:0width$X}", width = 2 * n as usize))
             }
             0x7A => {
-                let s = match self.conv(a1, "OpFix2dez")? {
+                let s = match self.conv(a1)? {
                     (1, v) => (v as i8).to_string(),
                     (2, v) => (v as i16).to_string(),
                     (_, v) => (v as i32).to_string(),
@@ -1056,7 +1017,7 @@ impl Ediabas {
                 self.put_text(a0, &s)
             }
             0xAB => {
-                let s = match self.conv(a1, "OpUfix2dez")? {
+                let s = match self.conv(a1)? {
                     (1, v) => (v as u8).to_string(),
                     (2, v) => (v as u16).to_string(),
                     (_, v) => v.to_string(),
@@ -1072,28 +1033,21 @@ impl Ediabas {
                 let v = self.float_cast.to_u32(self.float(a1)?);
                 self.put_logic(a0, v, 4)
             }
-            0x9B => self.flt2y(a0, a1, 4, "OpFlt2y4"),
-            0x9C => self.flt2y(a0, a1, 8, "OpFlt2y8"),
+            0x9B => self.flt2y(a0, a1, 4),
+            0x9C => self.flt2y(a0, a1, 8),
             0x9D | 0x9E => {
                 let b = self.bytes(a1)?;
-                let short = || {
-                    Error::msg(if b.is_empty() {
-                        "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')"
-                    } else {
-                        "The array starting from the specified index is not long enough to read a value of the specified type. (Parameter 'value')"
-                    })
-                };
                 let v = if op == 0x9D {
                     f32::from_le_bytes(
                         b.get(..4)
                             .and_then(|b| b.try_into().ok())
-                            .ok_or_else(short)?,
+                            .ok_or(ProgramError::TooShort)?,
                     ) as f64
                 } else {
                     f64::from_le_bytes(
                         b.get(..8)
                             .and_then(|b| b.try_into().ok())
-                            .ok_or_else(short)?,
+                            .ok_or(ProgramError::TooShort)?,
                     )
                 };
                 self.put_float(a0, v)
@@ -1174,44 +1128,29 @@ impl Ediabas {
             }
             // ---- error handling ------------------------------------------------------------------------
             0x43 => {
-                let m = self.ctx.trap_mask;
+                let m = self.traps.mask.0;
                 self.put(a0, m)?;
                 self.update_from_operand(a0)
             }
             0x44 => {
-                self.ctx.trap_mask = self.val0(a0)?;
+                self.traps.mask.0 = self.val0(a0)?;
                 Ok(())
             }
             0x45 => {
                 let v = self.val0(a0)?;
-                self.ctx.trap_bit = if v == 0 { alu::TRAP_ANY } else { v as i32 };
+                self.traps.bit = if v == 0 { alu::TRAP_ANY } else { v as i32 };
                 Ok(())
             }
             0x46 => {
-                self.ctx.trap_bit = -1;
+                self.traps.bit = -1;
                 Ok(())
             }
             0x4B => self.error(BIP(8)),
-            0x4D => {
-                let bit = self.ctx.trap_bit;
-                if bit < 0 {
-                    return Ok(());
-                }
-                self.ctx.raise_error(
-                    TRAP_BITS
-                        .iter()
-                        .find(|t| t.1 == bit)
-                        .map_or(BIP(0), |t| t.0),
-                )
-            }
+            0x4D => Ok(self.traps.raise_last()?),
             0xAC => {
                 let e = ErrorCode(self.val0(a0)?);
-                self.ctx
-                    .raise_error(if e < ErrorCode::run(0) || e > ErrorCode::LAST {
-                        BIP(1)
-                    } else {
-                        e
-                    })
+                let valid = (ErrorCode::run(0)..=ErrorCode::LAST).contains(&e);
+                Ok(self.traps.raise(if valid { e } else { BIP(1) })?)
             }
             // ---- files ---------------------------------------------------------------------------------
             0x59 => {
@@ -1314,7 +1253,7 @@ impl Ediabas {
             0x8B => {
                 let v = self.val0(a1)?.to_string();
                 let name = self.text(a0)?;
-                self.ctx.set_config_from_job(&name, &v)
+                Ok(self.ctx.set_config_from_job(&name, &v)?)
             }
             0x93 => {
                 let key = upper(&self.text(a0)?);
@@ -1332,10 +1271,7 @@ impl Ediabas {
                 let v = self.val0(a0)?;
                 let ms = if op == 0x6B { v.wrapping_mul(1000) } else { v } as i32;
                 match ms {
-                    i32::MIN..=-2 => {
-                        let m = "Number must be either non-negative and less than or equal to Int32.MaxValue or -1.";
-                        return Err(Error::arg("millisecondsTimeout", m));
-                    }
+                    i32::MIN..=-2 => return Err(ProgramError::WaitingTime.into()),
                     -1 => (self.sleep)(Duration::MAX),
                     _ => (self.sleep)(Duration::from_millis(ms as u64)),
                 }
@@ -1431,7 +1367,7 @@ impl Ediabas {
 
     fn op_move(&mut self, a0: &Operand, a1: &Operand) -> Result<()> {
         if !a0.is_array() || !a1.is_array() {
-            let n = self.vm.regs.data_len(&mut self.ctx, a0, true)?;
+            let n = self.vm.regs.data_len(&mut self.traps, a0, true)?;
             let v = self.val(a1, n)?;
             self.put(a0, v)?;
             self.flags().carry = false;
@@ -1439,7 +1375,7 @@ impl Ediabas {
                 .flags()
                 .after_logic(v, if a0.is_array() { 1 } else { n })?);
         }
-        match self.vm.regs.raw(&mut self.ctx, a1)? {
+        match self.vm.regs.raw(&mut self.traps, a1)? {
             Raw::Bytes(src) if a0.mode == Mode::RegS => {
                 let mut dest = self.bytes(a0)?;
                 if dest.len() < src.len() {
@@ -1449,8 +1385,8 @@ impl Ediabas {
                 self.put_raw(a0, dest)?;
             }
             _ => {
-                let again = self.vm.regs.raw(&mut self.ctx, a1)?;
-                self.vm.regs.set_raw(&mut self.ctx, a0, again, 1)?;
+                let again = self.vm.regs.raw(&mut self.traps, a1)?;
+                self.vm.regs.set_raw(&mut self.traps, a0, again, 1)?;
             }
         }
         self.vm.regs.flags = Flags::default();
@@ -1459,25 +1395,8 @@ impl Ediabas {
 
     fn execute_interface(&mut self, op: u8, a0: &Operand, a1: &Operand) -> Result<()> {
         match op {
-            0x26 | 0x27 => {
-                let Some(i) = &mut self.iface else {
-                    let name = if op == 0x26 {
-                        "OpXconnect"
-                    } else {
-                        "OpXhangup"
-                    };
-                    return Err(Error::arg(
-                        "interfaceClass",
-                        format_args!("{name}: No communication class present"),
-                    ));
-                };
-                if op == 0x26 {
-                    i.connect(&mut self.ctx)?
-                } else {
-                    i.disconnect(&mut self.ctx)?
-                };
-                return Ok(());
-            }
+            0x26 => return self.call(|i| i.connect()).map(drop),
+            0x27 => return self.call(|i| i.disconnect()).map(drop),
             0x28 => return self.xsetpar(a0),
             _ => {}
         }
@@ -1492,110 +1411,130 @@ impl Ediabas {
         }) {
             return Ok(());
         }
-        // arguments first, so that the interface can be borrowed together with the context
-        let (data, value) = match op {
-            0x29 | 0x2B => (self.bytes(a0)?, 0),
-            0x2A | 0x75 => (self.bytes(a1)?, 0),
-            0x42 | 0x74 | 0x77 => (Vec::new(), self.val0(a0)?),
-            0x71 => (Vec::new(), self.val0(a1)? & 0xFF),
-            0x76 => (self.bytes(a0)?, self.val0(a1)?),
-            _ => (Vec::new(), 0),
-        };
-        if matches!(op, 0x2A | 0x2B)
-            && data.first().is_some_and(|b| b & 0xC0 == 0xC0)
-            && self
-                .iface
-                .as_ref()
-                .is_some_and(|i| i.needs_functional_addresses())
+        match op {
+            0x29 => {
+                let data = self.bytes(a0)?;
+                if data.len() % 2 != 0 {
+                    return Err(ProgramError::OperandLength.into());
+                }
+                let mut len = data.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
+                if let (Some(a), Some(b)) = (len.next(), len.next()) {
+                    self.call(|i| {
+                        i.set_comm_answer_len([a, b]);
+                        Ok(())
+                    })?
+                    .ok();
+                }
+                Ok(())
+            }
+            0x2A => {
+                let data = self.bytes(a1)?;
+                self.provide_addresses(&data);
+                let r = self.call(|i| i.transmit_data(&data))?;
+                self.put_received(a0, r)
+            }
+            0x2B => {
+                let data = self.bytes(a0)?;
+                self.provide_addresses(&data);
+                self.call(|i| i.transmit_frequent(&data)).map(drop)
+            }
+            0x2C => {
+                let r = self.call(|i| i.receive_frequent())?;
+                self.put_received(a0, r)
+            }
+            0x2D => self.call(|i| i.stop_frequent()).map(drop),
+            0x2E => {
+                let r = match self.call(|i| i.key_bytes())? {
+                    Err(e) if e != NO_INTERFACE => Ok(Vec::new()),
+                    r => r,
+                };
+                self.put_received(a0, r)
+            }
+            0x2F => {
+                let r = match self.call(|i| i.state())? {
+                    Err(NO_SIGNAL) => Ok(vec![0x00, 0x30]),
+                    r => r,
+                };
+                self.put_received(a0, r)
+            }
+            0x30 => self.call(|i| i.boot()).map(drop),
+            0x31 => self.call(|i| i.reset()).map(drop),
+            0x32 => {
+                let t = self.iface().map_or("", |i| i.interface_type()).to_string();
+                self.put_text(a0, &t)
+            }
+            0x33 => {
+                let v = self.iface().map_or(0, |i| i.interface_version());
+                self.put(a0, v)
+            }
+            0x42 => {
+                let n = self.val0(a0)?;
+                self.call(|i| {
+                    i.set_comm_repeats(n);
+                    Ok(())
+                })
+                .map(drop)
+            }
+            0x6E => {
+                let v = self.call(|i| i.battery_voltage())?;
+                self.put_voltage(a0, v)
+            }
+            0x72 => {
+                let v = self.call(|i| i.ignition_voltage())?;
+                self.put_voltage(a0, v)
+            }
+            0x71 => {
+                let port = self.val0(a1)? & 0xFF;
+                let v = self.call(|i| Ok(i.get_port(port)))?;
+                self.put(a0, v.unwrap_or(0))
+            }
+            0x73 => {
+                let ok = self.call(|i| i.loop_test())?;
+                self.put(a0, ok.unwrap_or(false) as u32)
+            }
+            0x74 => {
+                let v = self.val0(a0)?;
+                self.call(|i| {
+                    i.set_program_voltage(v);
+                    Ok(())
+                })
+                .map(drop)
+            }
+            0x75 => {
+                let data = self.bytes(a1)?;
+                let r = self.call(|i| i.raw_data(&data))?;
+                self.put_received(a0, r)
+            }
+            0x76 => {
+                let (port, v) = (self.bytes(a0)?, self.val0(a1)?);
+                let port = port.first().copied().unwrap_or(0) as u32;
+                self.call(|i| {
+                    i.set_port(port, v);
+                    Ok(())
+                })
+                .map(drop)
+            }
+            0x77 => {
+                let time = self.val0(a0)?;
+                self.call(|i| {
+                    i.switch_si_relais(time);
+                    Ok(())
+                })
+                .map(drop)
+            }
+            _ => Err(ProgramError::Unsupported(MNEMONICS[op as usize]).into()),
+        }
+    }
+
+    /// Some adapters need the addresses of the control units for a functional request.
+    fn provide_addresses(&mut self, request: &[u8]) {
+        if request.first().is_some_and(|b| b & 0xC0 == 0xC0)
+            && self.iface().is_some_and(|i| i.needs_functional_addresses())
         {
             let addr = self.functional_addresses();
             if let Some(i) = &mut self.iface {
                 i.set_functional_addresses(addr);
             }
-        }
-        let ctx = &mut self.ctx;
-        let Some(i) = &mut self.iface else {
-            return Ok(());
-        };
-        match op {
-            0x29 => {
-                if data.len() % 2 != 0 {
-                    return Err(Error::arg("length", "OpXawlen: Invalid data length"));
-                }
-                let len: Vec<i16> = data
-                    .chunks(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                i.set_comm_answer_len(ctx, &len)
-            }
-            0x2A => {
-                let r = i.transmit_data(ctx, &data)?;
-                self.put_optional(a0, r)
-            }
-            0x2B => i.transmit_frequent(ctx, &data).map(drop),
-            0x2C => {
-                let r = i.receive_frequent(ctx)?;
-                self.put_optional(a0, r)
-            }
-            0x2D => i.stop_frequent(ctx).map(drop),
-            0x2E => {
-                let r = i.key_bytes(ctx)?;
-                self.put_optional(a0, r)
-            }
-            0x2F => {
-                let r = i.state(ctx)?;
-                self.put_optional(a0, r)
-            }
-            0x30 => i.boot(ctx).map(drop),
-            0x31 => i.reset(ctx).map(drop),
-            0x32 => {
-                let t = i.interface_type().to_string();
-                self.put_text(a0, &t)
-            }
-            0x33 => {
-                let v = i.interface_version();
-                self.put(a0, v)
-            }
-            0x42 => {
-                i.set_comm_repeats(value);
-                Ok(())
-            }
-            0x6E => {
-                let v = i.battery_voltage(ctx)?;
-                self.put_voltage(a0, v)
-            }
-            0x72 => {
-                let v = i.ignition_voltage(ctx)?;
-                self.put_voltage(a0, v)
-            }
-            0x71 => {
-                let v = i.get_port(value);
-                self.put(a0, v as u32)
-            }
-            0x73 => {
-                let v = i.loop_test(ctx)?;
-                self.put(a0, v)
-            }
-            0x74 => {
-                i.set_program_voltage(value);
-                Ok(())
-            }
-            0x75 => {
-                let r = i.raw_data(ctx, &data)?;
-                self.put_optional(a0, r)
-            }
-            0x76 => {
-                i.set_port(data.first().copied().unwrap_or(0) as u32, value);
-                Ok(())
-            }
-            0x77 => {
-                i.switch_si_relais(value);
-                Ok(())
-            }
-            _ => Err(Error::arg(
-                MNEMONICS[op as usize],
-                "executeJob: Function not implemented",
-            )),
         }
     }
 }

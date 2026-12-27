@@ -576,7 +576,7 @@ def trace(path):
     except OSError:
         return []
     lines, frequent, starting = [], False, False
-    for l in STAMP.sub("", text).splitlines():
+    for l in compare.kinds(STAMP.sub("", text).splitlines()):
         if SKIP.match(l.lstrip("\ufeff")):
             continue
         if l.startswith(" (Send Frequent)"):

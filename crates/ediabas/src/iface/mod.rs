@@ -14,22 +14,108 @@ mod tls;
 
 pub(crate) use obd::LineStore;
 
-use crate::ctx::{Ctx, LogLevel};
+use crate::ctx::{Ctx, Live, Log};
 use crate::dotnet::{eq_ignore_case, is_white, lower};
-use crate::error::{ErrorCode, Result};
+use crate::env::Environment;
+use crate::error::ErrorCode;
 use crate::names;
 use crate::simfile::{SimAddr, SimFile, DEFAULT_VOLTAGE};
+use crate::traps::TrapMask;
 use std::collections::VecDeque;
+use std::fmt;
 use std::path::Path;
 
 pub(crate) const IFH: fn(u32) -> ErrorCode = ErrorCode::ifh;
 
-/// Result of voltage queries without a value (`Int64.MinValue`).
-pub const NO_VOLTAGE: i64 = i64::MIN;
+/// Why a function of an interface has failed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The interpreter decides with the trap mask of the program if this ends the job.
+    Code(ErrorCode),
+    /// The program has passed a telegram or parameters that are too short for their own structure.
+    Malformed,
+}
 
-/// An EDIABAS interface.  Functions that fail with a masked error return `None`/`false` like the
-/// original, unmasked errors are returned as `Err`.
+pub type Result<T, E = Failure> = std::result::Result<T, E>;
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failure::Code(c) => write!(f, "Error occurred: {c}"),
+            Failure::Malformed => f.write_str("Malformed telegram or communication parameters"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl From<ErrorCode> for Failure {
+    fn from(c: ErrorCode) -> Self {
+        Failure::Code(c)
+    }
+}
+
+/// What an interface knows about the program that uses it.  The interpreter keeps it up to date.
+#[derive(Default)]
+pub struct Session {
+    pub(crate) log: Log,
+    pub(crate) env: Environment,
+    pub(crate) live: Live,
+    mask: TrapMask,
+    noted: Vec<ErrorCode>,
+    /// The error of [`tolerate`](Self::tolerate), which is in the trace already
+    logged: Option<ErrorCode>,
+}
+
+impl Session {
+    pub(crate) fn new(log: Log, env: Environment) -> Self {
+        Session {
+            log,
+            env,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn update(&mut self, mask: TrapMask, live: Option<Live>) {
+        self.mask = mask;
+        if let Some(l) = live {
+            self.live = l;
+        }
+    }
+
+    /// Reports an error without ending the current function.
+    pub fn note(&mut self, error: ErrorCode) {
+        self.log_once(error);
+        self.noted.push(error);
+    }
+
+    /// Goes on after an error that the program handles itself.
+    pub fn tolerate(&mut self, error: ErrorCode) -> Result<(), ErrorCode> {
+        if !self.mask.ignores(error) {
+            self.log.error(error);
+            self.logged = Some(error);
+            return Err(error);
+        }
+        self.note(error);
+        Ok(())
+    }
+
+    /// Writes an error to the trace, unless [`tolerate`](Self::tolerate) has just done that.
+    pub(crate) fn log_once(&mut self, error: ErrorCode) {
+        if self.logged.take() != Some(error) {
+            self.log.error(error);
+        }
+    }
+
+    /// The errors reported by [`note`](Self::note) and [`tolerate`](Self::tolerate) since the last call
+    pub(crate) fn take_noted(&mut self) -> Vec<ErrorCode> {
+        std::mem::take(&mut self.noted)
+    }
+}
+
+/// An EDIABAS interface.
 pub trait EdInterface: Send {
+    fn session(&mut self) -> &mut Session;
     fn sim(&self) -> &Simulation;
     fn sim_mut(&mut self) -> &mut Simulation;
 
@@ -38,20 +124,20 @@ pub trait EdInterface: Send {
     /// `ComPort` or, for ENET, `RemoteHost`
     fn set_connection(&mut self, _name: &str) {}
     /// `Ediabas` setter: reads the interface properties from the configuration
-    fn configure(&mut self, _ctx: &mut Ctx) {}
+    fn configure(&mut self, config: &Ctx, session: Session);
 
-    fn connect(&mut self, ctx: &mut Ctx) -> Result<bool>;
-    fn disconnect(&mut self, ctx: &mut Ctx) -> Result<bool>;
-    fn reset(&mut self, ctx: &mut Ctx) -> Result<bool>;
-    fn boot(&mut self, ctx: &mut Ctx) -> Result<bool>;
-    fn connected(&self, ctx: &Ctx) -> bool;
+    fn connect(&mut self) -> Result<()>;
+    fn disconnect(&mut self) -> Result<()>;
+    fn reset(&mut self) -> Result<()>;
+    fn boot(&mut self) -> Result<()>;
+    fn connected(&self) -> bool;
 
-    fn transmit_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>>;
-    fn transmit_frequent(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<bool>;
-    fn receive_frequent(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>>;
-    fn stop_frequent(&mut self, ctx: &mut Ctx) -> Result<bool>;
-    fn raw_data(&mut self, ctx: &mut Ctx, send: &[u8]) -> Result<Option<Vec<u8>>>;
-    fn transmit_cancel(&mut self, _ctx: &mut Ctx, _cancel: bool) {}
+    fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>>;
+    fn transmit_frequent(&mut self, send: &[u8]) -> Result<()>;
+    fn receive_frequent(&mut self) -> Result<Vec<u8>>;
+    fn stop_frequent(&mut self) -> Result<()>;
+    fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>>;
+    fn transmit_cancel(&mut self, _cancel: bool) {}
 
     /// Tells if functional requests need the addresses of the table `GROBNAME`.
     fn needs_functional_addresses(&self) -> bool {
@@ -60,8 +146,8 @@ pub trait EdInterface: Send {
     fn set_functional_addresses(&mut self, _addr: Vec<u8>) {}
 
     fn set_comm_repeats(&mut self, _repeats: u32) {}
-    fn set_comm_parameter(&mut self, ctx: &mut Ctx, par: Option<Vec<u32>>) -> Result<()>;
-    fn set_comm_answer_len(&mut self, ctx: &mut Ctx, len: &[i16]) -> Result<()>;
+    fn set_comm_parameter(&mut self, par: Option<Vec<u32>>) -> Result<()>;
+    fn set_comm_answer_len(&mut self, len: [i16; 2]);
 
     fn interface_type(&self) -> &str;
     fn interface_version(&self) -> u32;
@@ -69,12 +155,14 @@ pub trait EdInterface: Send {
     fn interface_ver_name(&self) -> &str {
         "IFH-STD Version 7.6.0"
     }
-    fn key_bytes(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>>;
-    fn state(&mut self, ctx: &mut Ctx) -> Result<Option<Vec<u8>>>;
-    fn loop_test(&mut self, ctx: &mut Ctx) -> Result<u32>;
-    fn battery_voltage(&mut self, ctx: &mut Ctx) -> Result<i64>;
-    fn ignition_voltage(&mut self, ctx: &mut Ctx) -> Result<i64>;
-    fn get_port(&mut self, _index: u32) -> i64 {
+    fn key_bytes(&mut self) -> Result<Vec<u8>>;
+    fn state(&mut self) -> Result<Vec<u8>>;
+    fn loop_test(&mut self) -> Result<bool>;
+    /// In mV
+    fn battery_voltage(&mut self) -> Result<i32>;
+    /// In mV
+    fn ignition_voltage(&mut self) -> Result<i32>;
+    fn get_port(&mut self, _index: u32) -> u32 {
         0
     }
     fn set_port(&mut self, _index: u32, _value: u32) {}
@@ -105,7 +193,7 @@ pub fn from_name(name: &str) -> Option<Box<dyn EdInterface>> {
 
 /// `TelLengthBmwFast`: telegram length without checksum.  Short telegrams throw in the original.
 pub(crate) fn bmw_fast_len(b: &[u8]) -> Result<usize> {
-    let at = |i: usize| b.get(i).map(|&v| v as usize).ok_or_else(index_error);
+    let at = |i: usize| b.get(i).map(|&v| v as usize).ok_or(Failure::Malformed);
     let n = match at(0)? & 0x3F {
         0 => match at(3)? {
             0 => (at(4)? << 8) + at(5)? + 6,
@@ -114,10 +202,6 @@ pub(crate) fn bmw_fast_len(b: &[u8]) -> Result<usize> {
         n => n + 3,
     };
     Ok(n.min(b.len()))
-}
-
-pub(crate) fn index_error() -> crate::error::Error {
-    crate::error::Error::msg("Index was outside the bounds of the array.")
 }
 
 /// `CalcChecksumBmwFast`
@@ -137,24 +221,15 @@ pub struct Simulation {
 }
 
 impl Simulation {
-    /// `IsSimulationMode`
-    pub fn active(ctx: &Ctx) -> bool {
-        ctx.simulation
-            && ctx
-                .simulation_path
-                .as_deref()
-                .is_some_and(|p| !p.is_empty() && Path::new(p).is_dir())
-    }
-
     /// `LoadInterfaceSimFile`
-    pub(crate) fn load_interface(&mut self, ctx: &mut Ctx, interface_type: &str) -> bool {
+    pub(crate) fn load_interface(&mut self, s: &mut Session, interface_type: &str) {
         self.unload_interface();
-        if !Self::active(ctx) {
-            return false;
-        }
-        let mut names_list: Vec<String> = ctx
-            .config("SimulationInterfaces")
-            .unwrap_or("")
+        let Some(dir) = s.live.simulation() else {
+            return;
+        };
+        let mut names_list: Vec<String> = s
+            .live
+            .simulation_interfaces
             .split(',')
             .filter(|s| !s.is_empty())
             .map(|s| lower(s.trim_matches(is_white)))
@@ -162,27 +237,25 @@ impl Simulation {
         if !names_list.iter().any(|n| eq_ignore_case(n, interface_type)) {
             names_list.push(lower(interface_type));
         }
-        let dir = ctx.simulation_path.clone().unwrap_or_default();
         let found = names_list.iter().find_map(|n| {
             if n.contains('*') {
-                return find_file(&dir, &format!("{n}.sim"));
+                return find_file(dir, &format!("{n}.sim"));
             }
-            let path = names::combine(&dir, &lower(&format!("{n}.sim")));
+            let path = names::combine(dir, &lower(&format!("{n}.sim")));
             Path::new(&path).is_file().then_some(path)
         });
         if let Some(path) = found {
             let Ok(file) = SimFile::load(&path) else {
-                return false;
+                return;
             };
             let valid = file.valid;
             self.interface_file = Some(file);
             if !valid {
-                let _ = ctx.set_error(IFH(26));
-                return false;
+                s.note(IFH(26));
+                return;
             }
         }
         self.connected = true;
-        true
     }
 
     /// `UnloadInterfaceSimFile`
@@ -196,29 +269,19 @@ impl Simulation {
         self.connected = false;
     }
 
-    /// `LoadSgbdSimFile`: errors are reported through the callback only
-    pub(crate) fn load_sgbd(&mut self, ctx: &mut Ctx, file: &str) {
+    /// `LoadSgbdSimFile`: an error is returned to be reported, but does not end the job.
+    pub(crate) fn load_sgbd(&mut self, dir: Option<&str>, file: &str) -> Option<ErrorCode> {
         self.unload_sgbd();
-        if !Self::active(ctx) || file.is_empty() {
-            return;
-        }
+        let dir = dir.filter(|_| !file.is_empty())?;
         let cut = file.len() - names::extension(file).len();
-        let dir = ctx.simulation_path.clone().unwrap_or_default();
-        let path = names::combine(&dir, &lower(&format!("{}.sim", &file[..cut])));
+        let path = names::combine(dir, &lower(&format!("{}.sim", &file[..cut])));
         if !Path::new(&path).is_file() {
-            if self.interface_file.is_none() {
-                let _ = ctx.set_error(IFH(26));
-            }
-            return;
+            return self.interface_file.is_none().then_some(IFH(26));
         }
-        let Ok(sim) = SimFile::load(&path) else {
-            return;
-        };
+        let sim = SimFile::load(&path).ok()?;
         let valid = sim.valid;
         self.sgbd_file = Some(sim);
-        if !valid {
-            let _ = ctx.set_error(IFH(26));
-        }
+        (!valid).then_some(IFH(26))
     }
 
     fn unload_sgbd(&mut self) {
@@ -229,13 +292,11 @@ impl Simulation {
     }
 
     /// `TransmitSimulationInternal`
-    fn answer(&mut self, ctx: &mut Ctx, send: &[u8], addr: SimAddr) -> Result<Option<Vec<u8>>> {
+    fn answer(&mut self, log: &Log, send: &[u8], addr: SimAddr) -> Result<Option<Vec<u8>>> {
         // the original prints the ECU address twice
         let ecu = addr.ecu.unwrap_or(0);
-        ctx.log(LogLevel::Ifh, || {
-            format!("Transmit sim ECU={ecu:02X}, Wake={ecu:02X}")
-        });
-        ctx.log_data(LogLevel::Ifh, send, "Send sim");
+        log.ifh(|| format!("Transmit sim ECU={ecu:02X}, Wake={ecu:02X}"));
+        log.data(send, "Send sim");
         for (file, info) in [
             (&mut self.sgbd_file, "Rec sim SGBD"),
             (&mut self.interface_file, "Rec sim interface"),
@@ -246,36 +307,33 @@ impl Simulation {
                 r = f.response(send, SimAddr::default())?;
             }
             if let Some(r) = r {
-                ctx.log_data(LogLevel::Ifh, &r, info);
+                log.data(&r, info);
                 return Ok(Some(r));
             }
         }
-        ctx.log(LogLevel::Ifh, || "*** No simulation data".into());
+        log.text("*** No simulation data");
         Ok(None)
     }
 
     /// `TransmitSimulationData`
     pub(crate) fn transmit(
         &mut self,
-        ctx: &mut Ctx,
+        log: &Log,
         send: &[u8],
         addr: SimAddr,
         bmw_fast: bool,
     ) -> Result<Option<Vec<u8>>> {
-        if !self.connected {
-            ctx.set_error(IFH(56))?;
-            return Ok(None);
-        }
+        self.check()?;
         if send.is_empty() {
-            ctx.log(LogLevel::Ifh, || "Simulation request len zero".into());
+            log.text("Simulation request len zero");
         }
         if !bmw_fast {
             self.queue.clear();
-            return self.answer(ctx, send, addr);
+            return self.answer(log, send, addr);
         }
         if !send.is_empty() {
             self.queue.clear();
-            let Some(mut rest) = self.answer(ctx, send, addr)? else {
+            let Some(mut rest) = self.answer(log, send, addr)? else {
                 return Ok(None);
             };
             loop {
@@ -295,33 +353,24 @@ impl Simulation {
                 }
             }
             let n = self.queue.len();
-            ctx.log(LogLevel::Ifh, || {
-                format!("BMW FAST simulation responses queued: {n}")
-            });
+            log.ifh(|| format!("BMW FAST simulation responses queued: {n}"));
         } else {
             let n = self.queue.len();
-            ctx.log(LogLevel::Ifh, || {
-                format!("BMW FAST simulation queue count: {n}")
-            });
+            log.ifh(|| format!("BMW FAST simulation queue count: {n}"));
         }
         let r = self.queue.pop_front();
         match &r {
-            Some(d) => ctx.log_data(LogLevel::Ifh, d, "BMW FAST sim rec"),
-            None => ctx.log(LogLevel::Ifh, || "BMW FAST simulation queue empty".into()),
+            Some(d) => log.data(d, "BMW FAST sim rec"),
+            None => log.text("BMW FAST simulation queue empty"),
         }
         Ok(r)
     }
 
     /// `GetKeyBytesSimulation`
-    pub(crate) fn key_bytes(&mut self, ctx: &mut Ctx, addr: SimAddr) -> Result<Option<Vec<u8>>> {
-        if !self.connected {
-            ctx.set_error(IFH(56))?;
-            return Ok(None);
-        }
+    pub(crate) fn key_bytes(&mut self, log: &Log, addr: SimAddr) -> Result<Option<Vec<u8>>> {
+        self.check()?;
         let ecu = addr.ecu.unwrap_or(0);
-        ctx.log(LogLevel::Ifh, || {
-            format!("KeyBytes sim ECU={ecu:02X}, Wake={ecu:02X}")
-        });
+        log.ifh(|| format!("KeyBytes sim ECU={ecu:02X}, Wake={ecu:02X}"));
         for f in [&mut self.sgbd_file, &mut self.interface_file]
             .into_iter()
             .flatten()
@@ -334,24 +383,30 @@ impl Simulation {
                 return Ok(r);
             }
         }
-        ctx.log(LogLevel::Ifh, || "*** No KeyBytes simulation data".into());
+        log.text("*** No KeyBytes simulation data");
         Ok(None)
     }
 
-    fn voltage(&self, ctx: &mut Ctx, get: fn(&SimFile) -> i32) -> Result<i64> {
-        if !self.connected {
-            ctx.set_error(IFH(56))?;
-            return Ok(NO_VOLTAGE);
+    /// Fails without a loaded interface.
+    fn check(&self) -> Result<()> {
+        if self.connected {
+            Ok(())
+        } else {
+            Err(IFH(56).into())
         }
-        Ok(self.interface_file.as_ref().map_or(DEFAULT_VOLTAGE, get) as i64)
     }
 
-    pub(crate) fn ubat(&self, ctx: &mut Ctx) -> Result<i64> {
-        self.voltage(ctx, |f| f.ubat_volt)
+    fn voltage(&self, get: fn(&SimFile) -> i32) -> Result<i32> {
+        self.check()?;
+        Ok(self.interface_file.as_ref().map_or(DEFAULT_VOLTAGE, get))
     }
 
-    pub(crate) fn ignition(&self, ctx: &mut Ctx) -> Result<i64> {
-        self.voltage(ctx, |f| f.ignition_volt)
+    pub(crate) fn ubat(&self) -> Result<i32> {
+        self.voltage(|f| f.ubat_volt)
+    }
+
+    pub(crate) fn ignition(&self) -> Result<i32> {
+        self.voltage(|f| f.ignition_volt)
     }
 
     /// `(name, value)` of UBATT and ignition current/history for the system result set
@@ -385,20 +440,16 @@ fn find_file(dir: &str, pattern: &str) -> Option<String> {
     })
 }
 
-/// Shared implementation of the `CommAnswerLen` setter
-pub(crate) fn update_answer_len(ctx: &mut Ctx, target: &mut [i16; 2], len: &[i16]) {
-    if let [a, b, ..] = *len {
-        *target = [a, b];
-        ctx.log(LogLevel::Ifh, || format!("Answer length: {a:04X} {b:04X}"));
-    }
-}
-
-pub(crate) fn log_words(ctx: &mut Ctx, data: &[u32], info: impl FnOnce() -> String) {
-    ctx.log(LogLevel::Ifh, || {
+pub(crate) fn log_words(log: &Log, data: &[u32], info: impl FnOnce() -> String) {
+    log.ifh(|| {
         format!(
             " ({}): {}",
             info(),
             data.iter().map(|v| format!("{v:08X} ")).collect::<String>()
         )
     });
+}
+
+pub(crate) fn log_answer_len(log: &Log, [a, b]: [i16; 2]) {
+    log.ifh(|| format!("Answer length: {a:04X} {b:04X}"));
 }
