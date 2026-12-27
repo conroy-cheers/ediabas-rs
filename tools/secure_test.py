@@ -382,6 +382,8 @@ def make_case(seed, i, pki, machine):
                 files[f"resp/{k}.json"] = json.dumps(j) if not 0.2 < bad < 0.25 else "{"
         if r.random() < 0.15:
             cfg["SslBC"] = 0
+            if len(chain) > 1:  # .NET ignores the intermediate certificates of the peer
+                script["tls"]["chain"] = pki.chain([f"srv_{kind}"])
             if kind == "ec" and r.random() < 0.5:  # rustls has no P-521 for TLS 1.2
                 script["tls"]["version"] = V12
             if "CHACHA20" in (script["tls"]["ciphers"] or ""):

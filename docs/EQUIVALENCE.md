@@ -86,6 +86,8 @@ TLS, service 29, ICOM and adapters without an address:
   which Bouncy Castle does not. `SslBC` only selects how errors are reported.
 * The trace has no line `tls-unique`, which `rustls` does not tell. Details of TLS errors have other texts.
 * With `SslBC=0` the trusted certificates of the operating system are not accepted, only those of `SslSecurityPath`.
+* With `SslBC=0` the original only accepts a vehicle whose certificate a trusted one has issued directly, because it
+  ignores the intermediate certificates that the vehicle sends. Here they are used, as with `SslBC=1`.
 * A certificate that limits the names of others (`nameConstraints`) is rejected, as the limits are not evaluated.
 * Trusted certificates may also be DER files.
 * If the challenge of the vehicle is longer than the telegram, the original adds bytes of older telegrams.
@@ -170,7 +172,22 @@ The kernel has not changed since the proofs were run.
 Global state was removed, programs, settings, parameters and errors got types, and the communication thread became the
 owner of the line. After each of these steps everything was compared again. The last state:
 
-@@TABLE@@
+| Test, seed 7001 | Amount | Differences |
+|---|---|---|
+| `fuzz_vm.py` with trace | 1,800 cases, 3,969,770 trace lines | 0 |
+| `fuzz_vm.py` without trace | 900 cases | 0 |
+| `compare.py` | the same 1,700 and 16 cases | 0 |
+| `fuzz_sim.py`, `fuzz_num.py` | 700,000 questions, 50,000 conversions | 0 |
+| `compare_cli.py` | 60 command lines | 1: order of a result name with `£`, see section 3 |
+| `enet_test.py` | 50 conversations, 153 telegrams | 0 |
+| `secure_test.py` | 60 conversations, 23 with TLS, 6 with an accepted proof | 0 |
+| `adapter_test.py` | 200 conversations, 3,440 telegrams | 0 |
+| `serial_test.py` | 200 conversations, 1,148 telegrams | 0 |
+| `clock_test.py` | `date`, `time`, `ticks` | 0 |
+
+Batches in between found three errors that were in the port before the refactoring as well: the trace of a TLS handshake
+without an answer, the tester present telegram of an EDIC if the parameters end within it, and the intermediate
+certificates with `SslBC=0` (section 3). The first two are corrected.
 
 The programming interface is not part of the original; `cargo test` checks it with a small SGBD (`tools/make_fixture.py`).
 
