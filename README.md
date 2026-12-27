@@ -103,6 +103,24 @@ The TLS connection uses `rustls` with the cryptography of the [RustCrypto](https
 that needs no C code. The library that joins the two, `rustls-rustcrypto`, is a **pre-release, and its authors advise to use it
 at one's own risk**.
 
+## Development with Nix
+
+`flake.nix` pins everything that is needed:
+
+| Command | Meaning |
+|---|---|
+| `nix develop` | Rust with `clippy`, `rustfmt` and `rust-analyzer`, Python |
+| `nix develop .#full` | also .NET, the compiled original, Kani, Z3 and OpenSSL, for everything in `tools` and `proofs` |
+| `nix flake check` | all checks |
+| `nix run .#compare-interfaces -- <seed> <cases>` | compares ENET, TLS, adapters and serial port with the original |
+| `nix build` | `ediabastest` |
+| `nix fmt` | formats the Nix files |
+
+The checks are the tests, `clippy`, documentation and formatting, a type check with the oldest supported Rust and for Windows,
+the proofs, that generated files are up to date, and comparisons with the original for the interpreter, numbers,
+simulation files and the command line. The interfaces are not among them, because time limits decide some of their cases.
+Proofs, comparisons and `.#full` exist for `x86_64-linux` only.
+
 ## Layout
 
 * `crates/ediabas-kernel`: arithmetic, flags, branches, register file (`no_std`, pure functions)
@@ -110,6 +128,7 @@ at one's own risk**.
 * `proofs`: machine-checked equality of the kernel and the compiled C#
 * `oracle`: projects that build the original for the comparison
 * `tools`: fuzzers and comparison scripts
+* `nix`: packages and checks of the flake
 
 `docs/EQUIVALENCE.md` says what "identical output" means here, what is proved, what is only tested and how to
 repeat it.

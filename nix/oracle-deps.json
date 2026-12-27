@@ -1,0 +1,107 @@
+[
+  {
+    "pname": "BouncyCastle.Cryptography",
+    "version": "2.7.0",
+    "hash": "sha256-8JH/zKtNA5k+Zgus4ndlmnne4JcvVNfx9L1G1oCWYkE="
+  },
+  {
+    "pname": "Mono.Options",
+    "version": "6.12.0.148",
+    "hash": "sha256-YKYb5juLBDFxDNC0u1oasGRjGZToDz1HUkA6xeRMah8="
+  },
+  {
+    "pname": "Newtonsoft.Json",
+    "version": "13.0.4",
+    "hash": "sha256-8JCB1FdAW681qXP6DFDWvycu1oPyVoxaYgpJ2pUvZSk="
+  },
+  {
+    "pname": "runtime.android-arm.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-0bmEpMPAiSEhdP2H3Bvg0ff8KRXTQu0aGLqYVI2F/PU="
+  },
+  {
+    "pname": "runtime.android-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-Aqm6VWSZxYNCa8gQWU7Q+cKIWX37Q6UE0RNzkj/koII="
+  },
+  {
+    "pname": "runtime.android-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-vezeUUu1BXyWEDrpeAn3RyY+Vv3lpJrci4aHGUHtVoI="
+  },
+  {
+    "pname": "runtime.android-x86.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-6GJzb9UexgNnFaHJBNLG7uxf5liqGh057EHjuLtKSyU="
+  },
+  {
+    "pname": "runtime.linux-arm.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-uHS8k38GqY1M2kPfXs6Bc36rStAmd1ZuLSR1iWKgcJk="
+  },
+  {
+    "pname": "runtime.linux-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-eaHdglk1iNU/Ty2rn7GbudvqI6q25y+eNrqTpSgTfZ0="
+  },
+  {
+    "pname": "runtime.linux-bionic-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-y3J+p3irikjtVrMJtli6H3IGQAeOVshjkaAVECfZlkk="
+  },
+  {
+    "pname": "runtime.linux-bionic-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-zlt85cJSeBm9trSiDhkpV6Nw7S690kzSPd/wx/v2qbE="
+  },
+  {
+    "pname": "runtime.linux-musl-arm.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-ZAtXp2uDBpVpG9HHbeLZ5w3Ln79MHdt+cwgvJPY+WJA="
+  },
+  {
+    "pname": "runtime.linux-musl-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-GCaY7Z2aLuzMlWmcFIvbcXGrcmb+q1BkxcvD33QTteg="
+  },
+  {
+    "pname": "runtime.linux-musl-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-K1/gbb0SdxgDhsPj9rsTG4foTfZFftQUxxcmXT8Wvwg="
+  },
+  {
+    "pname": "runtime.linux-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-cSHAhaeJdoQj7eKaI7IjwB8h+cQ2g1Y2bBoICDJ0KmU="
+  },
+  {
+    "pname": "runtime.maccatalyst-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-bk+AqLL0adtZXVC+8YF1BWOsNjG3tSc/rydcofmB64M="
+  },
+  {
+    "pname": "runtime.maccatalyst-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-5KSoEKd7QF5CU7iwkvyti97+pa29avAFcOyesWtJbuY="
+  },
+  {
+    "pname": "runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-3SZpws8shcfG5t3yoBdDgEWWXP/bYf7nzHjV3tM/6Fk="
+  },
+  {
+    "pname": "runtime.osx-arm64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-T1zODxopq9H2/godqHDX1BfQWjqDbKLfhH6q5vjnN84="
+  },
+  {
+    "pname": "runtime.osx-x64.runtime.native.System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-4UR7eOC/gedTplZ9hA5MlN1CkWWkfErt52DVBjOdS8k="
+  },
+  {
+    "pname": "System.IO.Ports",
+    "version": "10.0.0",
+    "hash": "sha256-Mq7n4amAU/XA4En16KQLneEZl8EPFTJ7Zbl0TqdvM8g="
+  }
+]

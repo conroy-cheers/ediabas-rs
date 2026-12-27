@@ -268,6 +268,10 @@ namespace with an interface that was made to look wireless.
 
 ## 6. Repeat it
 
+`nix flake check` runs the proofs and smaller comparisons, and checks that `ediabasnet.il.txt` is the code of the compiled
+original. `nix develop .#full` has all programs for the commands below; there `$ORACLE` and `$ORACLE_CLI` are the
+compiled programs and `$UPSTREAM` is `$UP/EdiabasLib`. Without Nix:
+
 Needs the .NET 10 SDK, Python 3, a clone of the original in `$UP`, `openssl` for `secure_test.py`, and for the proofs Kani and Z3.
 
 ```
