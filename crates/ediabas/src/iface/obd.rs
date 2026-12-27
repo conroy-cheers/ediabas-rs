@@ -12,7 +12,7 @@ use super::{
     elm::ElmWifi,
 };
 use super::{index_error, log_words, update_answer_len, EdInterface, Simulation, IFH, NO_VOLTAGE};
-use crate::ctx::{Ctx, LogLevel};
+use crate::ctx::{Ctx, Log, LogLevel};
 use crate::dotnet::starts_with_ignore_case;
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::{string_to_float, string_to_value};
@@ -95,22 +95,29 @@ impl LineKind {
     }
 }
 
-/// Lines that are not used by an interface.  They are static objects in the original, so an open
-/// connection (`ObdKeepConnectionOpen`) and the state of the adapter outlive the interface.
-static LINES: Mutex<[Option<Line>; 4]> = Mutex::new([None, None, None, None]);
+/// The lines of an [`Environment`](crate::Environment) that are not used by an interface, so that an
+/// open connection (`ObdKeepConnectionOpen`) and the state of the adapter outlive the interface.
+#[derive(Default)]
+pub(crate) struct LineStore(Mutex<[Option<Line>; 4]>);
 
-fn take_line(kind: LineKind, log: &crate::ctx::Log) -> Line {
-    let stored = lock(&LINES)[kind as usize].take();
-    let mut line = stored.unwrap_or_else(|| match kind {
-        LineKind::Serial => Line::Serial(SerialLine::default()),
-        LineKind::Bluetooth => Line::Adapter(Box::new(Bluetooth::new(log.clone()))),
-        LineKind::Elm => Line::Adapter(Box::new(ElmWifi::new(log.clone()))),
-        LineKind::Wifi => Line::Adapter(Box::new(CustomWifi::new(log.clone()))),
-    });
-    if let Line::Adapter(a) = &mut line {
-        a.attach(log.clone());
+impl LineStore {
+    fn take(&self, kind: LineKind, log: &Log) -> Line {
+        let stored = lock(&self.0)[kind as usize].take();
+        let mut line = stored.unwrap_or_else(|| match kind {
+            LineKind::Serial => Line::Serial(SerialLine::default()),
+            LineKind::Bluetooth => Line::Adapter(Box::new(Bluetooth::new(log.clone()))),
+            LineKind::Elm => Line::Adapter(Box::new(ElmWifi::new(log.clone()))),
+            LineKind::Wifi => Line::Adapter(Box::new(CustomWifi::new(log.clone()))),
+        });
+        if let Line::Adapter(a) = &mut line {
+            a.attach(log.clone());
+        }
+        line
     }
-    line
+
+    fn put(&self, kind: LineKind, line: Line) {
+        lock(&self.0)[kind as usize] = Some(line);
+    }
 }
 
 pub struct ObdInterface {
@@ -143,7 +150,7 @@ pub struct ObdInterface {
 
 impl ObdInterface {
     pub fn new(kind: Kind) -> Self {
-        let comm = Comm::new(kind, Ctx::new().trace());
+        let comm = Comm::new(kind, Log::none());
         ObdInterface {
             kind,
             sim: Simulation::default(),
@@ -198,9 +205,9 @@ impl ObdInterface {
     }
 
     /// Returns the line to the store
-    fn release_line(&mut self) {
+    fn release_line(&mut self, ctx: &Ctx) {
         let line = std::mem::take(&mut self.comm().line);
-        lock(&LINES)[self.line_kind as usize] = Some(line);
+        ctx.env.lines().put(self.line_kind, line);
         self.line_kind = LineKind::Serial;
         (self.control, self.dsr) = (None, None);
     }
@@ -882,12 +889,12 @@ impl EdInterface for ObdInterface {
         if Simulation::active(ctx) {
             return Ok(true);
         }
-        self.release_line();
+        self.release_line(ctx);
         self.line_kind = LineKind::of(&self.com_port);
         self.last_kind = self.line_kind;
         self.has_ignition_status = false;
         let log = ctx.trace();
-        let mut line = take_line(self.line_kind, &log);
+        let mut line = ctx.env.lines().take(self.line_kind, &log);
         let opened = match &mut line {
             Line::Adapter(a) => {
                 a.set_keep_open(keep_open(ctx));
@@ -931,7 +938,7 @@ impl EdInterface for ObdInterface {
         if self.line_kind != self.last_kind {
             // a repeated disconnect goes to the adapter as well
             self.line_kind = self.last_kind;
-            let line = take_line(self.line_kind, &ctx.trace());
+            let line = ctx.env.lines().take(self.line_kind, &ctx.trace());
             self.comm().line = line;
         }
         let ok = match &mut self.comm().line {
@@ -944,7 +951,7 @@ impl EdInterface for ObdInterface {
                 true
             }
         };
-        self.release_line();
+        self.release_line(ctx);
         Ok(ok)
     }
 

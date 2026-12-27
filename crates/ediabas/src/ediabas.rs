@@ -4,18 +4,18 @@ use crate::ctx::{hex_list, Ctx, LogLevel, VariantInfo};
 use crate::dotnet::{
     char_upper, cp1252_decode, cp1252_encode, eq_ignore_case, lower, upper, FloatCast,
 };
+use crate::env::Environment;
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::{string_to_value, ResultData, ResultType, Value};
 use crate::iface::{EdInterface, Simulation};
 use crate::ini::IniFile;
-use crate::names::{self, combine, file_stem, GRP_EXT, PRG_EXT};
+use crate::names::{self, combine, file_stem, FileNames, GRP_EXT, PRG_EXT};
 use crate::prg::{self, Descriptions, JobInfo, PrgFile, TableSet, VersionInfo};
 use crate::vm::Regs;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 const JOB_INIT: &str = "INITIALISIERUNG";
@@ -38,12 +38,6 @@ const BIP_VERSION: i64 = 0x07_07_03;
 
 /// One set of results; keys are upper case names in insertion order.
 pub type ResultSet = IndexMap<String, ResultData>;
-
-/// `None` until something is stored
-type SharedData = Option<HashMap<String, Vec<u8>>>;
-
-/// `SharedDataDict` with `_instanceCount`: shared memory of all instances in the process.
-pub(crate) static SHARED: Mutex<(usize, SharedData)> = Mutex::new((0, None));
 
 /// `ArgInfo`
 #[derive(Default)]
@@ -86,28 +80,30 @@ impl Progress {
     }
 }
 
-/// Table file selected by `tabset`/`tabsetex` instead of the main file.
-pub(crate) struct TableExt {
-    pub file: Rc<PrgFile>,
-    pub is_base: bool,
-    pub tables: Option<TableSet>,
+/// The file whose tables are used
+#[derive(Default)]
+pub(crate) enum TableFile {
+    #[default]
+    Main,
+    /// Selected by `tabset`/`tabsetex`; `None` if its tables cannot be read
+    Other(Option<TableSet>),
 }
 
-type ProgressFn = Box<dyn FnMut(i32, &str)>;
-type AbortFn = Box<dyn FnMut() -> bool>;
+type ProgressFn = Box<dyn FnMut(i32, &str) + Send>;
+type AbortFn = Box<dyn FnMut() -> bool + Send>;
 
 /// An EDIABAS instance (`EdiabasNet`).
 pub struct Ediabas {
     pub(crate) ctx: Ctx,
     pub(crate) iface: Option<Box<dyn EdInterface>>,
     pub(crate) r: Regs,
-    pub(crate) name_encoding: bool,
+    pub(crate) file_names: FileNames,
     /// Conversion of out-of-range floating point numbers, see [`FloatCast`].
     pub float_cast: FloatCast,
     /// `NoInitForVJobs`: virtual jobs do not run INITIALISIERUNG
     pub no_init_for_vjobs: bool,
-    pub(crate) clock: Box<dyn Fn() -> chrono::NaiveDateTime>,
-    pub(crate) sleep: Box<dyn FnMut(Duration)>,
+    pub(crate) clock: Box<dyn Fn() -> chrono::NaiveDateTime + Send>,
+    pub(crate) sleep: Box<dyn FnMut(Duration) + Send>,
     progress_fn: Option<ProgressFn>,
     abort_fn: Option<AbortFn>,
 
@@ -124,14 +120,14 @@ pub struct Ediabas {
 
     group_name: String,
     family_name: String,
-    sgbd: Option<Rc<PrgFile>>,
-    base: Option<Rc<PrgFile>>,
+    sgbd: Option<Arc<PrgFile>>,
+    base: Option<Arc<PrgFile>>,
     uses: Option<Vec<String>>,
     version: Option<VersionInfo>,
     descriptions: Option<Descriptions>,
     jobs: Option<(Vec<JobInfo>, HashMap<String, usize>)>,
     pub(crate) tables: Option<TableSet>,
-    pub(crate) table_ext: Option<TableExt>,
+    pub(crate) table_file: TableFile,
     pub(crate) table_index: i32,
     pub(crate) table_row: i32,
     pub(crate) files: [Option<UserFile>; 5],
@@ -170,15 +166,12 @@ fn read_xml_settings(text: &str) -> Option<Vec<(String, String)>> {
 
 impl Ediabas {
     /// `config` is either a list `key=value;key=value` or `@` and the path of a configuration file.
-    pub fn new(config: Option<&str>) -> Self {
-        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        shared.0 += 1;
-        drop(shared);
+    pub fn new(env: &Environment, config: Option<&str>) -> Self {
         let mut e = Ediabas {
-            ctx: Ctx::new(),
+            ctx: Ctx::new(env),
             iface: None,
             r: Regs::new(),
-            name_encoding: names::encode_file_name_key().is_some(),
+            file_names: FileNames::Plain,
             float_cast: FloatCast::default(),
             no_init_for_vjobs: false,
             clock: Box::new(|| chrono::Local::now().naive_local()),
@@ -208,7 +201,7 @@ impl Ediabas {
             descriptions: None,
             jobs: None,
             tables: None,
-            table_ext: None,
+            table_file: TableFile::Main,
             table_index: -1,
             table_row: -1,
             files: Default::default(),
@@ -367,27 +360,27 @@ impl Ediabas {
     }
 
     /// `ErrorRaisedFunc`
-    pub fn on_error(&mut self, f: impl FnMut(ErrorCode) + 'static) {
+    pub fn on_error(&mut self, f: impl FnMut(ErrorCode) + Send + 'static) {
         self.ctx.error_raised = Some(Box::new(f));
     }
 
     /// `ProgressJobFunc`, called with the percentage (-1 if unknown) and the progress text
-    pub fn on_progress(&mut self, f: impl FnMut(i32, &str) + 'static) {
+    pub fn on_progress(&mut self, f: impl FnMut(i32, &str) + Send + 'static) {
         self.progress_fn = Some(Box::new(f));
     }
 
     /// `AbortJobFunc`, asked before every instruction
-    pub fn on_abort(&mut self, f: impl FnMut() -> bool + 'static) {
+    pub fn on_abort(&mut self, f: impl FnMut() -> bool + Send + 'static) {
         self.abort_fn = Some(Box::new(f));
     }
 
     /// Replaces the wall clock seen by `date`, `time` and `ticks`.
-    pub fn set_clock(&mut self, f: impl Fn() -> chrono::NaiveDateTime + 'static) {
+    pub fn set_clock(&mut self, f: impl Fn() -> chrono::NaiveDateTime + Send + 'static) {
         self.clock = Box::new(f);
     }
 
     /// Replaces the sleep function used by `wait` and `waitex`.
-    pub fn set_sleep(&mut self, f: impl FnMut(Duration) + 'static) {
+    pub fn set_sleep(&mut self, f: impl FnMut(Duration) + Send + 'static) {
         self.sleep = Box::new(f);
     }
 
@@ -474,9 +467,9 @@ impl Ediabas {
         Ok(())
     }
 
-    /// `EnableFileNameEncoding`
-    pub fn set_file_name_encoding(&mut self, on: bool) {
-        self.name_encoding = on;
+    /// `EnableFileNameEncoding` and `EncodeFileNameKey`
+    pub fn set_file_names(&mut self, names: FileNames) {
+        self.file_names = names;
     }
 
     /// `CloseSgbd`: the file is closed before the next job
@@ -511,38 +504,27 @@ impl Ediabas {
 
     /// `CloseTableFs`
     pub(crate) fn close_table_file(&mut self) {
-        if let Some(t) = self.table_ext.take() {
-            if !t.is_base {
-                t.file.dispose();
-            }
-        }
+        self.table_file = TableFile::Main;
         self.table_index = -1;
         self.table_row = -1;
     }
 
     /// `SetTableFs`; the file stays selected even if its tables cannot be read
-    pub(crate) fn set_table_file(&mut self, file: Rc<PrgFile>, is_base: bool) -> Result<()> {
-        self.table_ext = Some(TableExt {
-            file: file.clone(),
-            is_base,
-            tables: None,
-        });
-        let tables = TableSet::read(&file)?;
-        if let Some(t) = &mut self.table_ext {
-            t.tables = Some(tables);
-        }
+    pub(crate) fn set_table_file(&mut self, file: &Arc<PrgFile>) -> Result<()> {
+        self.table_file = TableFile::Other(None);
+        self.table_file = TableFile::Other(Some(TableSet::read(file)?));
         Ok(())
     }
 
     /// `GetTableInfos(GetTableFs())`
     pub(crate) fn table_set(&mut self) -> Option<&mut TableSet> {
-        match &mut self.table_ext {
-            Some(t) => t.tables.as_mut(),
-            None => self.tables.as_mut(),
+        match &mut self.table_file {
+            TableFile::Other(t) => t.as_mut(),
+            TableFile::Main => self.tables.as_mut(),
         }
     }
 
-    pub(crate) fn base_file(&self) -> Option<Rc<PrgFile>> {
+    pub(crate) fn base_file(&self) -> Option<Arc<PrgFile>> {
         self.base.clone()
     }
 
@@ -554,7 +536,7 @@ impl Ediabas {
             return Ok(true);
         }
         let path = combine(&self.ctx.ecu_path, &self.ctx.sgbd_name);
-        let Some(f) = PrgFile::open(&path, self.name_encoding) else {
+        let Some(f) = PrgFile::open(&path, &self.file_names) else {
             self.ctx.log(LogLevel::Error, || {
                 format!("OpenSgbdFs file not found: {path}")
             });
@@ -581,7 +563,7 @@ impl Ediabas {
         let mut jobs = prg::read_jobs(f, None)?;
         for u in self.uses.clone().unwrap_or_default() {
             let path = combine(&self.ctx.ecu_path, &(lower(&u) + PRG_EXT));
-            match PrgFile::open(&path, self.name_encoding) {
+            match PrgFile::open(&path, &self.file_names) {
                 Some(b) => match prg::read_jobs(&b, Some(&u)) {
                     Ok(list) => jobs.extend(list),
                     Err(e) => self
@@ -623,9 +605,7 @@ impl Ediabas {
             } else {
                 self.exit_job()
             };
-            if let Some(f) = self.sgbd.take() {
-                f.dispose();
-            }
+            self.sgbd = None;
             r?;
         }
         if let Some(i) = &mut self.iface {
@@ -671,7 +651,7 @@ impl Ediabas {
         let stem = file_stem(file);
         let exists = |ext: &str| {
             let p = combine(dir, &format!("{stem}{ext}"));
-            names::real_file_name(&p, self.name_encoding)
+            names::real_file_name(&p, &self.file_names)
                 .is_some_and(|r| Path::new(&r).is_file())
                 .then_some(p)
         };
@@ -681,7 +661,7 @@ impl Ediabas {
             });
             return Err(Error::arg(file, "GetFileType: File not found"));
         };
-        let r = PrgFile::open(&path, self.name_encoding)
+        let r = PrgFile::open(&path, &self.file_names)
             .ok_or_else(|| Error::msg("open"))
             .and_then(|f| prg::file_type(&f));
         r.map_err(|e| {
@@ -926,7 +906,7 @@ impl Ediabas {
         };
         if let Some(u) = &job.uses {
             let path = combine(&self.ctx.ecu_path, &(lower(u) + PRG_EXT));
-            let r = match PrgFile::open(&path, self.name_encoding) {
+            let r = match PrgFile::open(&path, &self.file_names) {
                 None => Err(Error::msg("open")),
                 Some(f) => {
                     self.base = Some(f.clone());
@@ -936,7 +916,6 @@ impl Ediabas {
                         });
                         e
                     });
-                    f.dispose();
                     r
                 }
             };
@@ -1000,7 +979,7 @@ impl Ediabas {
         self.files = Default::default();
         self.job_end = false;
 
-        let r = self.interpret_loop(file).map_err(|e| {
+        let r = self.interpret_loop(file, job).map_err(|e| {
             self.ctx
                 .log(LogLevel::Error, || format!("executeJob Exception: {e}"));
             if e.is_ediabas() {
@@ -1015,7 +994,11 @@ impl Ediabas {
         r
     }
 
-    fn interpret_loop(&mut self, file: &PrgFile) -> Result<()> {
+    fn interpret_loop(&mut self, file: &PrgFile, job: &JobInfo) -> Result<()> {
+        if job.uses.is_none() && self.sgbd.is_none() {
+            // INITIALISIERUNG failed with an error that it had masked itself
+            return Err(Error::null_ref());
+        }
         while !self.job_end {
             let step = self.decode(file)?;
             if self.abort_fn.as_mut().is_some_and(|f| f()) {
@@ -1241,7 +1224,7 @@ impl Ediabas {
         self.descriptions.as_ref().ok_or_else(Error::null_ref)
     }
 
-    fn job_description(&mut self, job: Option<String>) -> Result<Option<Rc<Vec<String>>>> {
+    fn job_description(&mut self, job: Option<String>) -> Result<Option<Arc<Vec<String>>>> {
         let Some(job) = job else { return Ok(None) };
         let key: String = job.chars().map(char_upper).collect();
         Ok(self.read_descriptions()?.jobs.get(&key).cloned())
@@ -1270,10 +1253,5 @@ impl Drop for Ediabas {
             let _ = i.disconnect(&mut self.ctx);
         }
         self.ctx.close_log();
-        let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        s.0 -= 1;
-        if s.0 == 0 {
-            s.1 = None;
-        }
     }
 }

@@ -2,21 +2,18 @@
 
 use crate::dotnet::{ends_with_ignore_case, lower, upper};
 use std::path::Path;
-use std::sync::Mutex;
 
 pub const PRG_EXT: &str = ".prg";
 pub const GRP_EXT: &str = ".grp";
 pub const ENCODED_EXT: &str = ".enc0";
 
-/// `EdiabasNet.EncodeFileNameKey` (process wide, like the original).
-static ENCODE_KEY: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn encode_file_name_key() -> Option<String> {
-    ENCODE_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-pub fn set_encode_file_name_key(key: Option<String>) {
-    *ENCODE_KEY.lock().unwrap_or_else(|e| e.into_inner()) = key;
+/// How the names of the SGBD files are stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FileNames {
+    #[default]
+    Plain,
+    /// Files may also have an encoded name (extension `.enc0`).  An empty key is none.
+    Encoded { key: String },
 }
 
 /// `Path.GetFileName`
@@ -62,13 +59,13 @@ pub fn combine(a: &str, b: &str) -> String {
 }
 
 /// `MemoryStreamReader.GetRealFileName`: exact name, encoded name, then a case-insensitive match.
-pub fn real_file_name(path: &str, name_encoding: bool) -> Option<String> {
+pub fn real_file_name(path: &str, names: &FileNames) -> Option<String> {
     let is_file = |p: &str| Path::new(p).is_file();
     if is_file(path) {
         return Some(path.to_string());
     }
-    if name_encoding {
-        let enc = encode_file_path(path);
+    if let FileNames::Encoded { key } = names {
+        let enc = encode_file_path(path, key);
         if !enc.is_empty() && is_file(&enc) {
             return Some(enc);
         }
@@ -293,19 +290,16 @@ fn base32_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `EncodeFileName`; empty on failure
-pub fn encode_file_name(name: &str) -> String {
+pub fn encode_file_name(name: &str, key: &str) -> String {
     if name.is_empty() {
         return String::new();
     }
-    let mut n = lower(name);
-    if let Some(k) = encode_file_name_key() {
-        n = scramble(&n, &k);
-    }
+    let n = scramble(&lower(name), key);
     lower(&base32_encode(url_encode(&n).as_bytes())) + ENCODED_EXT
 }
 
 /// `DecodeFileName`; empty on failure
-pub fn decode_file_name(name: &str) -> String {
+pub fn decode_file_name(name: &str, key: &str) -> String {
     let base = file_stem(name);
     let ext = extension(name);
     if base.is_empty() || ext.len() != ENCODED_EXT.len() || !ends_with_ignore_case(ext, ENCODED_EXT)
@@ -313,20 +307,14 @@ pub fn decode_file_name(name: &str) -> String {
         return String::new();
     }
     match base32_decode(base) {
-        Some(d) if !d.is_empty() => {
-            let n = url_decode(&String::from_utf8_lossy(&d));
-            match encode_file_name_key() {
-                Some(k) => unscramble(&n, &k),
-                None => n,
-            }
-        }
+        Some(d) if !d.is_empty() => unscramble(&url_decode(&String::from_utf8_lossy(&d)), key),
         _ => String::new(),
     }
 }
 
 /// `EncodeFilePath`; empty on failure
-pub fn encode_file_path(path: &str) -> String {
-    let enc = encode_file_name(file_name(path));
+pub fn encode_file_path(path: &str, key: &str) -> String {
+    let enc = encode_file_name(file_name(path), key);
     if enc.is_empty() {
         enc
     } else {
@@ -335,8 +323,8 @@ pub fn encode_file_path(path: &str) -> String {
 }
 
 /// `DecodeFilePath`; the unchanged path if it is not an encoded name
-pub fn decode_file_path(path: &str) -> String {
-    let dec = decode_file_name(file_name(path));
+pub fn decode_file_path(path: &str, key: &str) -> String {
+    let dec = decode_file_name(file_name(path), key);
     if dec.is_empty() {
         path.to_string()
     } else {

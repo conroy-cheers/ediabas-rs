@@ -12,6 +12,8 @@ mod pki;
 pub mod s29;
 mod tls;
 
+pub(crate) use obd::LineStore;
+
 use crate::ctx::{Ctx, LogLevel};
 use crate::dotnet::{eq_ignore_case, is_white, lower};
 use crate::error::{ErrorCode, Result};
@@ -27,7 +29,7 @@ pub const NO_VOLTAGE: i64 = i64::MIN;
 
 /// An EDIABAS interface.  Functions that fail with a masked error return `None`/`false` like the
 /// original, unmasked errors are returned as `Err`.
-pub trait EdInterface {
+pub trait EdInterface: Send {
     fn sim(&self) -> &Simulation;
     fn sim_mut(&mut self) -> &mut Simulation;
 

@@ -4,15 +4,17 @@
 
 use ediabas::dotnet::{cp1252_encode, eq_ignore_case, format_custom, format_f64, FloatCast};
 use ediabas::{
-    format, format_result, iface, names, Ediabas, ErrorCode, ResultData, ResultSet, ResultType,
-    Value,
+    format, format_result, iface, names, Ediabas, Environment, ErrorCode, ResultData, ResultSet,
+    ResultType, Value,
 };
-use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc, Mutex, MutexGuard, PoisonError,
+};
 
 /// Names, takes a value, help text
 const OPTIONS: [(&str, bool, &str); 15] = [
@@ -160,9 +162,13 @@ fn show_help() {
 }
 
 #[derive(Clone)]
-struct Output(Rc<RefCell<Box<dyn Write>>>, bool);
+struct Output(Arc<Mutex<Box<dyn Write + Send>>>, bool);
 
 impl Output {
+    fn writer(&self) -> MutexGuard<'_, Box<dyn Write + Send>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn line(&self, text: &str) {
         let mut data = if self.1 {
             cp1252_encode(text)
@@ -170,7 +176,7 @@ impl Output {
             text.as_bytes().to_vec()
         };
         data.extend_from_slice(if cfg!(windows) { b"\r\n" } else { b"\n" });
-        let _ = self.0.borrow_mut().write_all(&data);
+        let _ = self.writer().write_all(&data);
     }
 }
 
@@ -276,7 +282,7 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
     }
     out.line(&format!("API Version: {}", ediabas::EDIABAS_VERSION));
 
-    let mut ed = Ediabas::new(o.cfg.as_deref());
+    let mut ed = Ediabas::new(&Environment::new(), o.cfg.as_deref());
     if o.ifh.is_empty() {
         o.ifh = ed.config("Interface").unwrap_or_default().to_string();
     }
@@ -300,10 +306,10 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
             to.line(&format!("Progress: {text}"));
         }
     });
-    let error_printed = Rc::new(Cell::new(false));
+    let error_printed = Arc::new(AtomicBool::new(false));
     let (to, printed) = (out.clone(), error_printed.clone());
     ed.on_error(move |e: ErrorCode| {
-        if !printed.replace(true) {
+        if !printed.swap(true, Relaxed) {
             to.line(&format!("Error occured: 0x{:08X} {}", e.0, e.description()));
         }
     });
@@ -319,7 +325,7 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
         if job.is_empty() {
             return stop("Empty job string");
         }
-        error_printed.set(false);
+        error_printed.store(false, Relaxed);
         ed.set_arg_binary(&[])?;
         ed.set_arg_binary_std(&[])?;
         ed.set_results_requests("")?;
@@ -383,7 +389,7 @@ fn main() -> ExitCode {
         show_help();
         return ExitCode::SUCCESS;
     }
-    let writer: Box<dyn Write> = if o.out.is_empty() {
+    let writer: Box<dyn Write + Send> = if o.out.is_empty() {
         Box::new(std::io::stdout())
     } else {
         match File::options()
@@ -400,12 +406,12 @@ fn main() -> ExitCode {
             }
         }
     };
-    let out = Output(Rc::new(RefCell::new(writer)), !o.out.is_empty());
+    let out = Output(Arc::new(Mutex::new(writer)), !o.out.is_empty());
     let ok = run(&mut o, &out).unwrap_or_else(|e| {
         out.line(&e.to_string());
         false
     });
-    let written = out.0.borrow_mut().flush().is_ok();
+    let written = out.writer().flush().is_ok();
     if ok && written {
         ExitCode::SUCCESS
     } else {

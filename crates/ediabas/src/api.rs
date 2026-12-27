@@ -19,6 +19,7 @@
 
 use crate::dotnet::upper;
 use crate::ediabas::{Ediabas, ResultSet};
+use crate::env::Environment;
 use crate::error::{Error, Result};
 use crate::format::{ResultData, ResultType, Value};
 use crate::iface::enet::EnetInterface;
@@ -86,6 +87,7 @@ impl Default for Interface {
 #[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct Builder {
+    env: Environment,
     config_file: Option<PathBuf>,
     ecu_path: Option<PathBuf>,
     simulation: Option<PathBuf>,
@@ -101,6 +103,13 @@ fn path_text(path: &Path) -> Result<&str> {
 }
 
 impl Builder {
+    /// Shares memory and connections with the other instances of this environment.  Without it the
+    /// instance is on its own.
+    pub fn environment(mut self, env: &Environment) -> Self {
+        self.env = env.clone();
+        self
+    }
+
     /// Directory of the `.prg` and `.grp` files
     pub fn ecu_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.ecu_path = Some(path.into());
@@ -151,7 +160,7 @@ impl Builder {
             Some(f) => Some(format!("@{}", path_text(f)?)),
             None => None,
         };
-        let mut ed = Ediabas::new(config.as_deref());
+        let mut ed = Ediabas::new(&self.env, config.as_deref());
         for (name, value) in &self.settings {
             ed.set_config(name, Some(value))?;
         }

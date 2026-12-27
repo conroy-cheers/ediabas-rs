@@ -2,7 +2,7 @@
 
 use crate::ctx::{LogLevel, TRAP_BITS};
 use crate::dotnet::{cp1252_encode, format_f64, len16, to_byte_hex, upper};
-use crate::ediabas::{Ediabas, UserFile, SHARED};
+use crate::ediabas::{Ediabas, UserFile};
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::{
     hex_to_bytes, round_significant, string_to_float, string_to_value, value_to_bcd,
@@ -374,7 +374,7 @@ impl Ediabas {
         self.close_table_file();
         let base = self.base_file();
         if let Some(b) = base.clone() {
-            self.set_table_file(b, true)?;
+            self.set_table_file(&b)?;
         }
         let name = self.text(a0)?;
         let mut found = self.select_table_index(&name)?;
@@ -404,7 +404,7 @@ impl Ediabas {
             let path = exact.or_else(|| {
                 paths
                     .iter()
-                    .find(|p| PrgFile::open(p, self.name_encoding).is_some())
+                    .find(|p| PrgFile::open(p, &self.file_names).is_some())
             });
             let missing = |e: &mut Self| {
                 e.ctx.log(LogLevel::Error, || {
@@ -416,10 +416,10 @@ impl Ediabas {
                 return missing(self);
             };
             self.close_table_file();
-            let Some(f) = PrgFile::open(path, self.name_encoding) else {
+            let Some(f) = PrgFile::open(path, &self.file_names) else {
                 return missing(self);
             };
-            if self.set_table_file(f, false).is_err() {
+            if self.set_table_file(&f).is_err() {
                 return missing(self);
             }
         }
@@ -582,8 +582,7 @@ impl Ediabas {
         if !std::path::Path::new(&name).is_file() {
             self.error(BIP(6))?;
         } else {
-            let data =
-                real_file_name(&name, self.name_encoding).and_then(|p| std::fs::read(p).ok());
+            let data = real_file_name(&name, &self.file_names).and_then(|p| std::fs::read(p).ok());
             // empty files cannot be mapped
             match data.filter(|d| !d.is_empty()) {
                 None => self.error(BIP(6))?,
@@ -1310,16 +1309,12 @@ impl Ediabas {
             0x93 => {
                 let key = upper(&self.text(a0)?);
                 let data = self.bytes(a1)?;
-                let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-                s.1.get_or_insert_with(Default::default).insert(key, data);
+                self.ctx.env.set_shared_memory(key, data);
                 Ok(())
             }
             0x94 => {
                 let key = upper(&self.text(a1)?);
-                let data = {
-                    let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-                    s.1.as_ref().and_then(|m| m.get(&key).cloned())
-                };
+                let data = self.ctx.env.shared_memory(&key);
                 self.flags().carry = data.is_none();
                 self.put_bytes(a0, data.unwrap_or_default())
             }

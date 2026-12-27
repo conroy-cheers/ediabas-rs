@@ -3,6 +3,7 @@
 //! through the back reference `EdiabasProtected`.
 
 use crate::dotnet::{eq_ignore_case, upper};
+use crate::env::Environment;
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::string_to_value;
 use crate::names;
@@ -10,7 +11,7 @@ use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// `EdiabasNet.EdLogLevel`
@@ -49,10 +50,7 @@ pub(crate) const TRAP_BITS: [(ErrorCode, i32); 23] = [
     (ErrorCode::ifh(74), 29),
 ];
 
-/// `EdiabasNet._firstLog`
-static FIRST_LOG: AtomicBool = AtomicBool::new(true);
-
-type ErrorFn = Box<dyn FnMut(ErrorCode)>;
+type ErrorFn = Box<dyn FnMut(ErrorCode) + Send>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct VariantInfo {
@@ -61,6 +59,7 @@ pub(crate) struct VariantInfo {
 }
 
 pub struct Ctx {
+    pub(crate) env: Environment,
     config: IndexMap<String, Option<String>>,
     pub(crate) lock_trace: bool,
     /// EDIABAS.INI, if there is one
@@ -85,8 +84,9 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(env: &Environment) -> Self {
         Ctx {
+            env: env.clone(),
             config: IndexMap::new(),
             lock_trace: false,
             ini_file: None,
@@ -105,7 +105,7 @@ impl Ctx {
             trap_mask: 0,
             error_last: ErrorCode::NONE,
             error_raised: None,
-            trace: Log::default(),
+            trace: Log::new(env),
         }
     }
 
@@ -318,22 +318,29 @@ const LOG_KEYS: [&str; 5] = [
 
 #[derive(Default)]
 struct LogFile {
+    env: Environment,
     writer: Option<BufWriter<File>>,
     flush: bool,
     info: Option<String>,
     config: [Option<String>; LOG_KEYS.len()],
 }
 
-impl Default for Log {
-    fn default() -> Self {
+impl Log {
+    fn new(env: &Environment) -> Self {
         Log(Arc::new(LogShared {
             level: AtomicI32::new(-1),
-            file: Mutex::default(),
+            file: Mutex::new(LogFile {
+                env: env.clone(),
+                ..Default::default()
+            }),
         }))
     }
-}
 
-impl Log {
+    /// A log without a file
+    pub fn none() -> Self {
+        Self::new(&Environment::default())
+    }
+
     fn file(&self) -> MutexGuard<'_, LogFile> {
         self.0.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -396,7 +403,7 @@ impl LogFile {
         }
         let info = self.info.clone().filter(|i| !i.is_empty());
         let Some(w) = &mut self.writer else { return };
-        FIRST_LOG.store(false, Ordering::Relaxed);
+        self.env.set_traced();
         if header {
             let _ = writeln!(
                 w,
@@ -431,7 +438,7 @@ impl LogFile {
             .filter(|n| !n.is_empty())
             .unwrap_or("ifh.trc".into());
         self.flush = self.value(4) == 0;
-        let allow = !FIRST_LOG.load(Ordering::Relaxed) || append != 0;
+        let allow = self.env.traced() || append != 0;
         for idx in 0..10 {
             let suffix = if idx > 0 {
                 format!("_{idx}")

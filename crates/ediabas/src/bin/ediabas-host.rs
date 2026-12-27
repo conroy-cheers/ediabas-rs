@@ -4,10 +4,14 @@ use ediabas::dotnet::{self, FloatCast};
 use ediabas::error::Result as EdResult;
 use ediabas::iface::obd::{Kind, LineFeatures, ObdInterface};
 use ediabas::simfile::{SimAddr, SimFile};
-use ediabas::{format, format_result, iface, names, Ediabas, ResultData, ResultType, Value};
-use std::cell::{Cell, RefCell};
+use ediabas::{
+    format, format_result, iface, names, Ediabas, Environment, ResultData, ResultType, Value,
+};
 use std::io::{BufRead, Write};
-use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc, Mutex,
+};
 
 fn esc(s: &str) -> String {
     let mut o = String::from("\"");
@@ -110,24 +114,32 @@ fn num(line: &str) -> String {
         }
         "iniint" => dotnet::parse_int_any(&unesc(w[1])).unwrap_or(0).to_string(),
         "enc" => {
-            names::set_encode_file_name_key(Some(unesc(w[2])));
-            let e = names::encode_file_name(&unesc(w[1]));
-            format!("{e} {}", esc(&names::decode_file_name(&e)))
+            let key = unesc(w[2]);
+            let e = names::encode_file_name(&unesc(w[1]), &key);
+            format!("{e} {}", esc(&names::decode_file_name(&e, &key)))
         }
         _ => "?".into(),
     }
 }
 
-type Out = Rc<RefCell<String>>;
+/// The output of a case
+#[derive(Clone, Default)]
+struct Out(Arc<Mutex<String>>);
+
+impl Out {
+    fn say(&self, line: &str) {
+        let mut o = self.0.lock().expect("output");
+        o.push_str(line);
+        o.push('\n');
+    }
+}
 
 fn dump(ed: &Ediabas, out: &Out) {
-    use std::fmt::Write;
-    let mut o = out.borrow_mut();
     let Some(sets) = ed.result_sets() else {
-        o.push_str("SETS <null>\n");
+        out.say("SETS <null>");
         return;
     };
-    let _ = writeln!(o, "SETS {}", sets.len());
+    out.say(&format!("SETS {}", sets.len()));
     for (i, set) in sets.iter().enumerate() {
         for (k, r) in set {
             let v = match &r.data {
@@ -139,7 +151,12 @@ fn dump(ed: &Ediabas, out: &Out) {
                     v.iter().map(|b| format!("{b:02X}")).collect::<String>()
                 ),
             };
-            let _ = writeln!(o, "R {i} {} {} {} {v}", esc(k), esc(&r.name), r.res_type);
+            out.say(&format!(
+                "R {i} {} {} {} {v}",
+                esc(k),
+                esc(&r.name),
+                r.res_type
+            ));
         }
     }
 }
@@ -164,14 +181,9 @@ fn set_args(ed: &mut Ediabas, p: &[&str]) -> EdResult<()> {
     Ok(())
 }
 
-fn run_case(w: &[String], out: &Out) -> EdResult<()> {
-    let say = |s: String| {
-        let mut o = out.borrow_mut();
-        o.push_str(&s);
-        o.push('\n');
-    };
+fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
     let max: u64 = w[3].parse().unwrap_or(0);
-    let mut ed = Ediabas::new(Some(&w[1]));
+    let mut ed = Ediabas::new(env, Some(&w[1]));
     let plain = std::env::var("KLINE_PLAIN").is_ok_and(|v| v == "1");
     let kind = [
         ("STD:OBD", Kind::Obd),
@@ -194,44 +206,38 @@ fn run_case(w: &[String], out: &Out) -> EdResult<()> {
     }
     ed.no_init_for_vjobs = w[4] == "1";
     let o = out.clone();
-    ed.on_error(move |e| o.borrow_mut().push_str(&format!("EVT error {}\n", e.0)));
+    ed.on_error(move |e| o.say(&format!("EVT error {}", e.0)));
     let o = out.clone();
-    ed.on_progress(move |p, t| {
-        o.borrow_mut()
-            .push_str(&format!("EVT progress {p} {}\n", esc(t)))
-    });
+    ed.on_progress(move |p, t| o.say(&format!("EVT progress {p} {}", esc(t))));
     if std::env::var_os("HOST_REPORT_SLEEP").is_some() {
         let name = w[0].clone();
         ed.set_sleep(move |d| eprintln!("SLEEP {name} {}", d.as_millis()));
     }
-    let steps = Rc::new(Cell::new(0));
+    let steps = Arc::new(AtomicU64::new(0));
     let s = steps.clone();
-    ed.on_abort(move || {
-        s.set(s.get() + 1);
-        s.get() > max
-    });
+    ed.on_abort(move || s.fetch_add(1, Relaxed) >= max);
     ed.set_config("EcuPath", Some(names::dir_name(&w[5])))?;
     for job in &w[6..] {
         if let Some(ms) = job.strip_prefix('!').and_then(|t| t.parse().ok()) {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             continue;
         }
-        steps.set(0);
+        steps.store(0, Relaxed);
         let p: Vec<&str> = job.split('#').collect();
-        say(format!("JOB {}", esc(job)));
+        out.say(&format!("JOB {}", esc(job)));
         set_args(&mut ed, &p)?;
         let sgbd = p.get(4).copied().unwrap_or(&w[5]);
         if let Err(e) = ed.resolve_sgbd_file(names::file_stem(sgbd)) {
-            say(format!("RESOLVE-EX {}", esc(&e.to_string())));
+            out.say(&format!("RESOLVE-EX {}", esc(&e.to_string())));
         }
         if let Err(e) = ed.execute_job(p[0]) {
-            say(format!(
+            out.say(&format!(
                 "JOB-EX {} {}",
                 net_bool(e.is_ediabas()),
                 esc(&e.to_string())
             ));
         }
-        say(format!(
+        out.say(&format!(
             "LAST {} {} {} {}",
             ed.error_code_last().0,
             esc(ed.sgbd_file_name()),
@@ -243,14 +249,17 @@ fn run_case(w: &[String], out: &Out) -> EdResult<()> {
     Ok(())
 }
 
-fn run(line: &str) -> String {
+/// The environment outlives the case like the static objects of the original, which only clears the
+/// shared memory with the last instance.
+fn run(env: &Environment, line: &str) -> String {
     let w: Vec<String> = line.split('\t').map(unesc).collect();
-    let out: Out = Rc::default();
-    let r = run_case(&w, &out);
-    let mut o = out.take();
+    let out = Out::default();
+    let r = run_case(env, &w, &out);
+    env.clear_shared_memory();
     if let Err(e) = r {
-        o.push_str(&format!("CASE-EX {}\n", esc(&e.to_string())));
+        out.say(&format!("CASE-EX {}", esc(&e.to_string())));
     }
+    let o = std::mem::take(&mut *out.0.lock().expect("output"));
     format!("CASE {}\n{o}END", w[0])
 }
 
@@ -297,10 +306,11 @@ fn main() {
     let stdin = std::io::stdin().lock();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut sim_file = None;
+    let env = Environment::new();
     for line in stdin.lines().map_while(Result::ok) {
         let answer = match mode.as_str() {
             "num" => num(&line),
-            "run" => run(&line),
+            "run" => run(&env, &line),
             "sim" => sim(&line, &mut sim_file),
             _ => "usage: ediabas-host num|run|sim".into(),
         };

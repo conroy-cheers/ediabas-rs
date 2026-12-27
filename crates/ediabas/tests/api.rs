@@ -150,3 +150,12 @@ fn translates_settings() -> Result<()> {
     assert!(wrong.build().is_err());
     Ok(())
 }
+
+#[test]
+fn moves_between_threads() -> Result<()> {
+    let mut ed = open()?;
+    let r = std::thread::spawn(move || Ok(ed.job("VALUES").run()?.get("BYTE")?));
+    let byte: Result<u8> = r.join().expect("thread");
+    assert_eq!(byte?, 200);
+    Ok(())
+}

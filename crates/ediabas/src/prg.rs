@@ -3,16 +3,14 @@
 use crate::dotnet::{cp1252_decode, starts_with_ignore_case, upper};
 use crate::error::{Error, Result};
 use crate::format::string_to_value;
-use crate::names;
+use crate::names::{self, FileNames};
 use indexmap::IndexMap;
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Contents of an open SGBD.  Everything except the header words is XORed with 0xF7.
 pub(crate) struct PrgFile {
     data: Vec<u8>,
-    disposed: Cell<bool>,
 }
 
 fn eof(what: &str) -> Error {
@@ -21,24 +19,12 @@ fn eof(what: &str) -> Error {
 
 impl PrgFile {
     /// `MemoryStreamReader.OpenRead`; empty files cannot be mapped and fail as well
-    pub fn open(path: &str, name_encoding: bool) -> Option<Rc<Self>> {
-        let data = std::fs::read(names::real_file_name(path, name_encoding)?).ok()?;
-        (!data.is_empty()).then(|| {
-            Rc::new(PrgFile {
-                data,
-                disposed: Cell::new(false),
-            })
-        })
-    }
-
-    pub fn dispose(&self) {
-        self.disposed.set(true);
+    pub fn open(path: &str, names: &FileNames) -> Option<Arc<Self>> {
+        let data = std::fs::read(names::real_file_name(path, names)?).ok()?;
+        (!data.is_empty()).then(|| Arc::new(PrgFile { data }))
     }
 
     fn plain(&self, pos: usize, len: usize, what: &str) -> Result<&[u8]> {
-        if self.disposed.get() {
-            return Err(Error::null_ref());
-        }
         pos.checked_add(len)
             .and_then(|end| self.data.get(pos..end))
             .ok_or_else(|| eof(what))
@@ -135,8 +121,8 @@ pub(crate) fn read_version(f: &PrgFile) -> Result<VersionInfo> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Descriptions {
-    pub global: Option<Rc<Vec<String>>>,
-    pub jobs: HashMap<String, Rc<Vec<String>>>,
+    pub global: Option<Arc<Vec<String>>>,
+    pub jobs: HashMap<String, Arc<Vec<String>>>,
 }
 
 /// `ReadDescriptions`
@@ -154,9 +140,9 @@ pub(crate) fn read_descriptions(f: &PrgFile) -> Result<Descriptions> {
     let mut job: Option<String> = None;
     let mut record: Vec<u8> = Vec::new();
     let mut store = |job: &Option<String>, list: Vec<String>| match job {
-        None => d.global = Some(Rc::new(list)),
+        None => d.global = Some(Arc::new(list)),
         Some(j) => {
-            d.jobs.entry(j.clone()).or_insert_with(|| Rc::new(list));
+            d.jobs.entry(j.clone()).or_insert_with(|| Arc::new(list));
         }
     };
     for i in 0..n {
@@ -231,14 +217,14 @@ pub(crate) struct Table {
 
 /// Tables of one file (`TableInfos` plus the stream they belong to).
 pub(crate) struct TableSet {
-    pub file: Rc<PrgFile>,
+    pub file: Arc<PrgFile>,
     pub tables: Vec<Table>,
     names: IndexMap<String, usize>,
 }
 
 impl TableSet {
     /// `ReadAllTables`
-    pub fn read(file: &Rc<PrgFile>) -> Result<TableSet> {
+    pub fn read(file: &Arc<PrgFile>) -> Result<TableSet> {
         let mut set = TableSet {
             file: file.clone(),
             tables: Vec::new(),
