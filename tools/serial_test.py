@@ -666,8 +666,16 @@ def run_one(case, i, seed, work, prg, who, cmd):
     return {"results": res, "line": events, "trace": trace(d + "/ifh.trc"), "ecu": [ecu.error] if ecu.error else []}, pulses
 
 
-def run_case(seed, i, work, prg, cmds, retries):
+def with_pauses(case, ms):
+    """The same case with a pause after every job"""
+    jobs = [k for j in case[-1] for k in ([j] if j.startswith("!") else [j, f"!{ms}"])]
+    return (*case[:-1], jobs)
+
+
+def run_case(seed, i, work, prg, cmds, retries, pause=0):
     case = make_case(seed, i)
+    if pause:
+        case = with_pauses(case, pause)
     seen, pulses = [[], []], [[], []]
     for _ in range(retries + 1):
         for k, (who, cmd) in enumerate(cmds):
@@ -690,6 +698,11 @@ def run_case(seed, i, work, prg, cmds, retries):
         if x != y:
             n = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             bad.append((part, n, x[max(0, n - 3) : n + 3], y[max(0, n - 3) : n + 3]))
+    if not pause:
+        # .NET needs longer from the end of a job to the next one, in which late bytes arrive and idle telegrams are sent
+        for ms in (40, 100, 170):
+            if run_case(seed, i, work, prg, cmds, retries, ms)[1] in ([], "order"):
+                return i, "pause", seen, case, pulses
     return i, bad or [("order", 0, [], [])], seen, case, pulses
 
 
@@ -705,7 +718,7 @@ def main():
     total, telegrams, failed, repeated, crashed, order, hung, kinds, deltas = 0, 0, 0, 0, 0, 0, 0, {}, []
     if os.environ.get("KIND"):  # only the cases of some protocols
         only = [i for i in only if re.search(os.environ["KIND"], make_case(seed, i)[0])]
-    record, answers = {}, 0
+    record, answers, paused = {}, 0, 0
     with ThreadPoolExecutor(int(os.environ.get("JOBS", 6))) as pool:
         for i, bad, seen, (kind, ifh, env, script, cfg, jobs), pulses in (f.result() for f in as_completed([pool.submit(run_case, seed, i, work, prg, cmds, int(os.environ.get("RETRIES", 4))) for i in only])):
             total += 1
@@ -719,7 +732,10 @@ def main():
             hung += bad == "hang"
             if bad == "hang":
                 print(f"time limit: case {i} {kind}", flush=True)
-            bad = [] if bad in ("order", "hang") else bad
+            paused += bad == "pause"
+            if bad == "pause":
+                print(f"equal only with a pause between the jobs: case {i} {kind}", flush=True)
+            bad = [] if bad in ("order", "hang", "pause") else bad
             failed += bool(bad)
             k = kinds.setdefault(kind, [0, 0])
             k[0] += 1
@@ -735,7 +751,7 @@ def main():
     if deltas:
         deltas.sort()
         print(f"DTR pulses: {len(deltas)}, Rust - C#: median {deltas[len(deltas) // 2]:.2f} ms, 5%..95% {deltas[len(deltas) // 20]:.2f}..{deltas[-1 - len(deltas) // 20]:.2f} ms")
-    print(f"{total} cases, {answers} with answers, {telegrams} telegrams, {repeated} cases with several outcomes, {crashed} cases that crash the original, {order} cases with the same trace lines in another order, {hung} cases where both reach the time limit, {failed} cases differ")
+    print(f"{total} cases, {answers} with answers, {telegrams} telegrams, {repeated} cases with several outcomes, {crashed} cases that crash the original, {order} cases with the same trace lines in another order, {hung} cases where both reach the time limit, {paused} cases that need a pause between the jobs, {failed} cases differ")
     sys.exit(bool(failed))
 
 

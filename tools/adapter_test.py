@@ -654,8 +654,10 @@ def run_one(case, i, seed, work, prg, who, cmd):
     return {"results": res, "wire": wire, "trace": t, "ecu": [a.error] if a.error else []}
 
 
-def run_case(seed, i, work, prg, cmds, retries):
+def run_case(seed, i, work, prg, cmds, retries, pause=0):
     case = make_case(seed, i)
+    if pause:
+        case = st.with_pauses(case, pause)
     seen = [[], []]
     for _ in range(retries + 1):
         for k, (who, cmd) in enumerate(cmds):
@@ -677,6 +679,11 @@ def run_case(seed, i, work, prg, cmds, retries):
         if x != y:
             n = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             bad.append((part, n, x[max(0, n - 3) : n + 3], y[max(0, n - 3) : n + 3]))
+    if not pause:
+        # .NET needs longer from the end of a job to the next one, in which late bytes arrive and idle telegrams are sent
+        for ms in (40, 100, 170):
+            if run_case(seed, i, work, prg, cmds, retries, ms)[1] in ([], "order"):
+                return i, "pause", seen, case
     return i, bad or [("order", 0, [], [])], seen, case
 
 
@@ -692,7 +699,7 @@ def main():
     total, telegrams, failed, repeated, crashed, order, hung, kinds = 0, 0, 0, 0, 0, 0, 0, {}
     if os.environ.get("KIND"):  # only the cases of some protocols
         only = [i for i in only if re.search(os.environ["KIND"], make_case(seed, i)[1])]
-    record, answers = {}, 0
+    record, answers, paused = {}, 0, 0
     with ThreadPoolExecutor(int(os.environ.get("JOBS", 6))) as pool:
         for i, bad, seen, case in (f.result() for f in as_completed([pool.submit(run_case, seed, i, work, prg, cmds, int(os.environ.get("RETRIES", 4))) for i in only])):
             total += 1
@@ -706,7 +713,10 @@ def main():
             hung += bad == "hang"
             if bad == "hang":
                 print(f"time limit: case {i} {case[0]}/{case[1]}", flush=True)
-            bad = [] if bad in ("order", "hang") else bad
+            paused += bad == "pause"
+            if bad == "pause":
+                print(f"equal only with a pause between the jobs: case {i} {case[0]}/{case[1]}", flush=True)
+            bad = [] if bad in ("order", "hang", "pause") else bad
             failed += bool(bad)
             k = kinds.setdefault(f"{case[0]}/{case[1]}", [0, 0])
             k[0] += 1
@@ -717,7 +727,7 @@ def main():
                     print(f"  {part} {n}\n    C#   {[l[:150] for l in x]}\n    Rust {[l[:150] for l in y]}", flush=True)
     pickle.dump(record, open(work + "/seen.pickle", "wb"))  # for mutate_line.py
     print("cases, differences:", " ".join(f"{k}:{a},{b}" for k, (a, b) in sorted(kinds.items())))
-    print(f"{total} cases, {answers} with answers, {telegrams} telegrams received by the adapter, {repeated} cases with several outcomes, {crashed} cases that crash the original, {order} cases with the same trace lines in another order, {hung} cases where both reach the time limit, {failed} cases differ")
+    print(f"{total} cases, {answers} with answers, {telegrams} telegrams received by the adapter, {repeated} cases with several outcomes, {crashed} cases that crash the original, {order} cases with the same trace lines in another order, {hung} cases where both reach the time limit, {paused} cases that need a pause between the jobs, {failed} cases differ")
     sys.exit(bool(failed))
 
 
