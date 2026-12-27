@@ -177,10 +177,6 @@ pub enum Error {
     },
     /// INITIALISIERUNG has failed.
     NotInitialized,
-    /// A standard job was not started.
-    NoResults {
-        job: String,
-    },
     /// A setting or a request that cannot be used
     Invalid(String),
     Result(ResultError),
@@ -215,7 +211,6 @@ impl fmt::Display for Error {
             Error::Aborted => f.write_str("Job aborted"),
             Error::NoVariant { group } => write!(f, "No variant found for group '{group}'"),
             Error::NotInitialized => f.write_str("Initialization has failed"),
-            Error::NoResults { job } => write!(f, "No results of job '{job}'"),
             Error::Invalid(m) => f.write_str(m),
             Error::Result(e) => e.fmt(f),
         }

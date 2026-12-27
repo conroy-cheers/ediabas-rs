@@ -12,12 +12,14 @@ mod params;
 mod pki;
 mod s29;
 mod tls;
+mod vehicle;
+mod worker;
 
 pub use enet::{Authentication, DoIpAddress, Enet, Host, Network, VehicleProtocol};
 pub use line::LineFeatures;
-pub(crate) use obd::LineStore;
 pub use obd::{Obd, Port};
 pub use s29::{CertificateRequest, CertificateSource, Credentials};
+pub(crate) use vehicle::LineStore;
 
 use crate::config::Config;
 use crate::dotnet::{eq_ignore_case, is_white, lower};
@@ -86,8 +88,6 @@ pub(crate) struct Session {
     pub log: Log,
     pub env: Environment,
     pub live: Live,
-    /// Directory with the simulation files; `None` if a vehicle is used
-    pub simulation: Option<String>,
     pub sgbd_name: String,
     mask: TrapMask,
     noted: Vec<ErrorCode>,
@@ -96,11 +96,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(log: Log, env: Environment, simulation: Option<String>) -> Self {
+    pub fn new(log: Log, env: Environment) -> Self {
         Session {
             log,
             env,
-            simulation,
             ..Default::default()
         }
     }
@@ -145,14 +144,13 @@ impl Session {
 /// An EDIABAS interface.
 pub(crate) trait EdInterface: Send {
     fn session(&mut self) -> &mut Session;
-    fn sim(&self) -> &Simulation;
-    fn sim_mut(&mut self) -> &mut Simulation;
+    /// What takes the place of a vehicle
+    fn simulation(&mut self) -> Option<&mut Simulation>;
 
     /// Loads the simulation data of the selected SGBD.  An error does not end the job.
     fn load_simulation(&mut self) -> Option<ErrorCode> {
-        let s = self.session();
-        let (dir, file) = (s.simulation.clone()?, s.sgbd_name.clone());
-        self.sim_mut().load_sgbd(&dir, &file)
+        let file = self.session().sgbd_name.clone();
+        self.simulation()?.load_sgbd(&file)
     }
 
     fn adapter_info(&mut self) -> AdapterInfo {
@@ -164,14 +162,24 @@ pub(crate) trait EdInterface: Send {
 
     fn connect(&mut self) -> Result<()>;
     fn disconnect(&mut self) -> Result<()>;
-    fn reset(&mut self) -> Result<()>;
-    fn boot(&mut self) -> Result<()>;
+    fn reset(&mut self) -> Result<()> {
+        self.set_comm_parameter(None)
+    }
+    fn boot(&mut self) -> Result<()> {
+        self.set_comm_parameter(None)
+    }
     fn connected(&self) -> bool;
 
     fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>>;
-    fn transmit_frequent(&mut self, send: &[u8]) -> Result<()>;
-    fn receive_frequent(&mut self) -> Result<Vec<u8>>;
-    fn stop_frequent(&mut self) -> Result<()>;
+    fn transmit_frequent(&mut self, _send: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn receive_frequent(&mut self) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn stop_frequent(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>>;
     fn transmit_cancel(&mut self, _cancel: bool) {}
 
@@ -191,7 +199,9 @@ pub(crate) trait EdInterface: Send {
     fn interface_ver_name(&self) -> &str {
         "IFH-STD Version 7.6.0"
     }
-    fn key_bytes(&mut self) -> Result<Vec<u8>>;
+    fn key_bytes(&mut self) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
     fn state(&mut self) -> Result<Vec<u8>>;
     fn loop_test(&mut self) -> Result<bool>;
     /// In mV
@@ -307,24 +317,25 @@ impl Interface {
         session: Session,
         config: &Config,
         ini_file: Option<&str>,
+        simulation: Option<Simulation>,
     ) -> Option<Box<dyn EdInterface>> {
-        use obd::{Kind, ObdInterface};
-        Some(match self {
+        let kind = match &self {
+            Interface::Edic(_) => obd::Kind::Edic,
+            Interface::Ads(_) => obd::Kind::Ads,
+            _ => obd::Kind::Obd,
+        };
+        let (name, enet) = match self {
             Interface::None => return None,
-            Interface::Obd(o) => Box::new(ObdInterface::new(Kind::Obd, o, session, config)),
-            Interface::Edic(o) => Box::new(ObdInterface::new(Kind::Edic, o, session, config)),
-            Interface::Ads(o) => Box::new(ObdInterface::new(Kind::Ads, o, session, config)),
-            Interface::Enet(e) => {
-                Box::new(enet::EnetInterface::new(None, e, session, config, ini_file))
+            Interface::Obd(o) | Interface::Edic(o) | Interface::Ads(o) => {
+                let i = obd::ObdInterface::new(kind, o, session, config, simulation);
+                return Some(Box::new(i));
             }
-            Interface::Rplus(n, e) => Box::new(enet::EnetInterface::new(
-                Some(n),
-                e,
-                session,
-                config,
-                ini_file,
-            )),
-        })
+            Interface::Enet(e) => (None, e),
+            Interface::Rplus(n, e) => (Some(n), e),
+        };
+        Some(enet::create(
+            name, enet, session, config, ini_file, simulation,
+        ))
     }
 }
 
@@ -354,6 +365,8 @@ pub(crate) fn checksum_sum(b: &[u8]) -> u8 {
 /// Simulation state of an interface (the simulation half of `EdInterfaceBase`).
 #[derive(Default)]
 pub(crate) struct Simulation {
+    /// Directory with the files
+    dir: String,
     interface_file: Option<SimFile>,
     sgbd_file: Option<SimFile>,
     queue: VecDeque<Vec<u8>>,
@@ -363,12 +376,17 @@ pub(crate) struct Simulation {
 }
 
 impl Simulation {
+    pub(crate) fn new(dir: String) -> Self {
+        Simulation {
+            dir,
+            ..Default::default()
+        }
+    }
+
     /// `LoadInterfaceSimFile`
     pub(crate) fn load_interface(&mut self, s: &mut Session, interface_type: &str) {
         self.unload_interface();
-        let Some(dir) = s.simulation.as_deref() else {
-            return;
-        };
+        let dir = self.dir.as_str();
         let mut names_list: Vec<String> = s
             .live
             .simulation_interfaces
@@ -412,13 +430,13 @@ impl Simulation {
     }
 
     /// `LoadSgbdSimFile`
-    pub(crate) fn load_sgbd(&mut self, dir: &str, file: &str) -> Option<ErrorCode> {
+    pub(crate) fn load_sgbd(&mut self, file: &str) -> Option<ErrorCode> {
         self.unload_sgbd();
         if file.is_empty() {
             return None;
         }
         let cut = file.len() - names::extension(file).len();
-        let path = names::combine(dir, &lower(&format!("{}.sim", &file[..cut])));
+        let path = names::combine(&self.dir, &lower(&format!("{}.sim", &file[..cut])));
         if !Path::new(&path).is_file() {
             return self.interface_file.is_none().then_some(IFH(26));
         }

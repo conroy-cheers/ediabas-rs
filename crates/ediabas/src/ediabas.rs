@@ -250,8 +250,9 @@ impl Ediabas {
             log.ifh(|| line);
         }
         let simulation = config.simulation_path().map(String::from);
-        let session = Session::new(log.clone(), env.clone(), simulation);
-        let iface = interface.create(session, &config, ini_file.as_deref());
+        let simulation = simulation.map(iface::Simulation::new);
+        let session = Session::new(log.clone(), env.clone());
+        let iface = interface.create(session, &config, ini_file.as_deref(), simulation);
         if let Some(i) = &iface {
             config.set("Interface", Some(&i.interface_name()));
             config.set("IfhVersion", Some(i.interface_ver_name()));
@@ -541,7 +542,9 @@ impl Ediabas {
         }
         r?;
         if let Some(i) = &mut self.iface {
-            i.sim_mut().unload_interface();
+            if let Some(s) = i.simulation() {
+                s.unload_interface();
+            }
         }
         Ok(())
     }
@@ -861,10 +864,10 @@ impl Ediabas {
 
     /// `CreateSystemResultDict`
     fn system_results(&mut self, job: &str, base: Option<&str>, count: usize) -> ResultSet {
-        let sim = self.iface().and_then(|i| {
-            let active = i.session().simulation.is_some();
-            active.then(|| i.sim().status())
-        });
+        let sim = self
+            .iface()
+            .and_then(|i| i.simulation())
+            .map(|s| s.status());
         let stem = file_stem(&self.sgbd.file);
         let mut set = ResultSet::new();
         let mut add = |r: ResultData| {

@@ -1,4 +1,4 @@
-//! Communication thread of `EdInterfaceObd` with the K-line and CAN protocols.
+//! K-line and CAN protocols of `EdInterfaceObd`.
 
 use super::checksum_sum;
 use super::line::{
@@ -6,17 +6,15 @@ use super::line::{
     CAN_DISCONNECT,
 };
 use super::obd::{Kind, Obd};
-use super::params::{KeepAlive, Parameters, Protocol, Retry, Transport};
-use super::{millis, IFH};
+use super::params::{KeepAlive, LineSetup, Parameters, Protocol, Retry, Transport};
+use super::IFH;
 use crate::dotnet::ends_with_ignore_case;
 use crate::error::ErrorCode;
 use crate::log::{Log, LogLevel};
 use std::collections::BTreeMap;
-use std::sync::atomic::{
-    AtomicBool, AtomicI16, AtomicI32, AtomicU32, AtomicUsize, Ordering::SeqCst,
-};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{sleep, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 pub(crate) const TRANS_BUFFER_SIZE: usize = 0x800;
@@ -27,8 +25,8 @@ const KWP1281_STATUS_TIMEOUT: Duration = Duration::from_millis(1000);
 const KWP1281_ERROR_DELAY: Duration = Duration::from_millis(150);
 const KWP1281_ERROR_RETRIES: i32 = 3;
 const KWP1281_INIT_DELAY: Duration = Duration::from_millis(2600);
-pub(crate) const KWP1281_INIT_LONG_DELAY: i32 = 2600;
-const KWP1281_INIT_SHORT_DELAY: i32 = 1500;
+pub(crate) const KWP1281_INIT_LONG_DELAY: Duration = Duration::from_millis(2600);
+const KWP1281_INIT_SHORT_DELAY: Duration = Duration::from_millis(1500);
 const KWP1281_END_OUTPUT: u8 = 0x06;
 const KWP1281_ACK: u8 = 0x09;
 const KWP1281_NACK: u8 = 0x0A;
@@ -38,189 +36,42 @@ const UDS_NO_SEND_DATA: u8 = 0x00;
 type Outcome = Result<usize, ErrorCode>;
 type Step = Result<(), ErrorCode>;
 
-/// `CommThreadCommands`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) enum Command {
-    #[default]
-    Idle,
-    SingleTransmit,
-    FrequentMode,
-    IdleTransmit,
-    Exit,
-}
-
+/// What everybody may look at while the communication thread is at work
 #[derive(Default)]
-struct Mailbox {
-    command: Command,
-    requested: u32,
-    answered: u32,
-    /// `SendBuffer`; key byte requests send the last telegram once more
-    send: Vec<u8>,
-    result: Option<Result<Vec<u8>, ErrorCode>>,
+pub(crate) struct Status {
+    ecu_connected: AtomicBool,
+    key_bytes: Mutex<Vec<u8>>,
 }
 
-/// Everything that the job thread may look at without waiting for the communication thread.
-#[derive(Default)]
-pub(crate) struct Shared {
-    mailbox: Mutex<Mailbox>,
-    request: Condvar,
-    answer: Condvar,
-    pub ecu_connected: AtomicBool,
-    /// `SendBufferFrequentLength`
-    pub frequent: AtomicUsize,
-    pub key_bytes: Mutex<Vec<u8>>,
-    /// `CommAnswerLen`
-    pub answer_len: [AtomicI16; 2],
-    /// `CommRepeats`
-    pub repeats: AtomicU32,
-    /// `ParEdicInitDelay`
-    init_delay: AtomicI32,
-    /// `ParEdicAddRetries`
-    add_retries: AtomicI32,
-    /// New parameters, used by the communication thread for its next action
-    pub settings: Mutex<Option<Settings>>,
-}
-
-/// Parameters owned by the job thread
-pub(crate) struct Settings {
-    pub p: Parameters,
-    pub edic: Edic,
-    /// `RetryComm`
-    pub retries: bool,
-    pub sgbd_name: String,
-}
-
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Shared {
-    pub fn answer_len(&self, i: usize) -> i32 {
-        self.answer_len[i].load(SeqCst) as i32
-    }
-    pub fn set_answer_len(&self, len: [i16; 2]) {
-        self.answer_len[0].store(len[0], SeqCst);
-        self.answer_len[1].store(len[1], SeqCst);
-    }
-    pub fn set_retry(&self, delay: Option<i32>, add_retries: i32) {
-        if let Some(d) = delay {
-            self.init_delay.store(d, SeqCst);
-        }
-        self.add_retries.store(add_retries, SeqCst);
-    }
+impl Status {
     pub fn connected(&self) -> bool {
         self.ecu_connected.load(SeqCst)
     }
     pub fn set_connected(&self, on: bool) {
         self.ecu_connected.store(on, SeqCst);
     }
-    pub fn frequent(&self) -> usize {
-        self.frequent.load(SeqCst)
+    pub fn key_bytes(&self) -> Vec<u8> {
+        lock(&self.key_bytes).clone()
+    }
+    pub fn set_key_bytes(&self, k: Vec<u8>) {
+        *lock(&self.key_bytes) = k;
     }
 }
 
-/// The running communication thread
-pub(crate) struct Worker {
-    shared: Arc<Shared>,
-    thread: JoinHandle<()>,
+/// What the interface tells the protocols before every request
+#[derive(Clone, Default)]
+pub(crate) struct Settings {
+    pub p: Parameters,
+    pub edic: Edic,
+    /// `RetryComm`
+    pub retries: bool,
+    /// `CommRepeats`
+    pub repeats: u32,
+    pub sgbd_name: String,
 }
 
-impl Worker {
-    pub fn start(comm: Arc<Mutex<Comm>>) -> std::io::Result<Self> {
-        let shared = lock(&comm).shared.clone();
-        {
-            let mut m = lock(&shared.mailbox);
-            (m.command, m.requested, m.answered) = (Command::Idle, 0, 0);
-        }
-        let s = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("ediabas-comm".into())
-            .spawn(move || run(&s, &comm))?;
-        Ok(Worker { shared, thread })
-    }
-
-    /// Passes a request on and waits for the answer.  `None`: the thread has died, which ends the
-    /// process in the original.
-    pub fn request(
-        &self,
-        command: Command,
-        send: Option<&[u8]>,
-    ) -> Option<Result<Vec<u8>, ErrorCode>> {
-        let mut m = lock(&self.shared.mailbox);
-        if let Some(d) = send {
-            m.send = d.to_vec();
-        }
-        m.requested += 1;
-        m.command = command;
-        m.result = None;
-        self.shared.request.notify_all();
-        while m.answered != m.requested {
-            if self.thread.is_finished() {
-                return None;
-            }
-            m = self
-                .shared
-                .answer
-                .wait_timeout(m, Duration::from_millis(10))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        Some(m.result.take().unwrap_or(Ok(Vec::new())))
-    }
-
-    pub fn stop(self) {
-        self.request(Command::Exit, None);
-        let _ = self.thread.join();
-    }
-}
-
-/// `CommThreadFunc`
-fn run(shared: &Shared, comm: &Mutex<Comm>) {
-    let mut last = 0;
-    loop {
-        let (command, requested, send) = {
-            let mut m = lock(&shared.mailbox);
-            if m.requested == last {
-                let ms = Duration::from_millis(10);
-                m = shared
-                    .request
-                    .wait_timeout(m, ms)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-            let new = m.requested != last;
-            (m.command, m.requested, new.then(|| m.send.clone()))
-        };
-        if command == Command::IdleTransmit {
-            let mut c = lock(comm);
-            c.sync();
-            let r = if shared.frequent() == 0 {
-                c.idle_trans()
-            } else {
-                c.frequent_trans()
-            };
-            drop(c);
-            let mut m = lock(&shared.mailbox);
-            if r.is_err() && m.command == Command::IdleTransmit {
-                m.command = Command::Idle;
-            }
-        }
-        let Some(send) = send else { continue };
-        last = requested;
-        let mut c = lock(comm);
-        c.sync();
-        c.send_thread[..send.len()].copy_from_slice(&send);
-        let (result, next) = c.serve(command, send.len());
-        drop(c);
-        let mut m = lock(&shared.mailbox);
-        m.result = result;
-        m.command = next;
-        m.answered = requested;
-        shared.answer.notify_all();
-        if command == Command::Exit {
-            return;
-        }
-    }
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -264,21 +115,33 @@ pub(crate) struct Edic {
 pub(crate) struct Comm {
     pub kind: Kind,
     pub log: Log,
-    pub shared: Arc<Shared>,
+    pub status: Arc<Status>,
     pub line: Line,
     set: Obd,
-    pub p: Parameters,
-    pub edic: Edic,
-    /// `RetryComm`
-    pub retries: bool,
-    pub sgbd_name: String,
+    p: Parameters,
+    edic: Edic,
+    retries: bool,
+    repeats: u32,
+    sgbd_name: String,
+    /// `CommAnswerLen`
+    pub answer_len: [i16; 2],
+    /// Pause before the initialization of an EDIC K-line
+    init_delay: Duration,
+    /// Repetitions in addition to those of the program
+    add_retries: u32,
+    /// There is something to do between the requests.
+    pub busy: bool,
     pub baud: i32,
     pub even_parity: bool,
     pub valid_kline: bool,
     pub valid_can: bool,
     can_status: CanStatus,
+    /// `SendBuffer`; key byte requests send the last telegram once more
+    last_send: Vec<u8>,
     send_thread: Vec<u8>,
     rec_thread: Vec<u8>,
+    /// Length of the telegram that is repeated in frequent mode, 0 without that
+    frequent: usize,
     send_frequent: Vec<u8>,
     rec_frequent: Vec<u8>,
     rec_frequent_len: usize,
@@ -330,24 +193,31 @@ fn ones(b: u8) -> u8 {
 }
 
 impl Comm {
-    pub fn new(kind: Kind, log: Log, set: Obd) -> Self {
+    pub fn new(kind: Kind, log: Log, set: Obd, status: Arc<Status>) -> Self {
         Comm {
             kind,
             log,
-            shared: Arc::default(),
+            status,
             line: Line::default(),
             set,
             p: Parameters::default(),
             edic: Edic::default(),
             retries: true,
+            repeats: 0,
             sgbd_name: String::new(),
+            answer_len: [0; 2],
+            init_delay: Duration::ZERO,
+            add_retries: 0,
+            busy: false,
             baud: 0,
             even_parity: false,
             valid_kline: false,
             valid_can: false,
             can_status: CanStatus::Undefined,
+            last_send: Vec::new(),
             send_thread: vec![0; TRANS_BUFFER_SIZE],
             rec_thread: vec![0; TRANS_BUFFER_SIZE],
+            frequent: 0,
             send_frequent: vec![0; TRANS_BUFFER_SIZE],
             rec_frequent: vec![0; TRANS_BUFFER_SIZE],
             rec_frequent_len: 0,
@@ -364,12 +234,43 @@ impl Comm {
         }
     }
 
-    fn sync(&mut self) {
-        let new = lock(&self.shared.settings).take();
-        if let Some(s) = new {
-            (self.p, self.edic, self.retries, self.sgbd_name) =
-                (s.p, s.edic, s.retries, s.sgbd_name);
+    pub fn apply(&mut self, s: Settings) {
+        self.p = s.p;
+        self.edic = s.edic;
+        self.retries = s.retries;
+        self.repeats = s.repeats;
+        self.sgbd_name = s.sgbd_name;
+    }
+
+    pub fn set_retry(&mut self, init_delay: Option<Duration>, add_retries: u32) {
+        if let Some(d) = init_delay {
+            self.init_delay = d;
         }
+        self.add_retries = add_retries;
+    }
+
+    /// Line and signals until the first transmission
+    pub fn set_line(&mut self, setup: LineSetup) -> bool {
+        let LineSetup {
+            baud,
+            even_parity,
+            dtr,
+        } = setup;
+        let ok = match &mut self.line {
+            Line::Adapter(a) => {
+                if !a.set_config(LineConfig::new(LineProtocol::Uart, baud, even_parity)) {
+                    return false;
+                }
+                a.set_interbyte_time(Duration::ZERO);
+                true
+            }
+            Line::Serial(s) => s
+                .configure(baud, even_parity)
+                .and_then(|_| s.update_lines(dtr, false))
+                .is_ok(),
+        };
+        (self.baud, self.even_parity) = (baud, even_parity);
+        ok
     }
 
     /// Restores the buffers after a panic of the thread
@@ -396,12 +297,12 @@ impl Comm {
         self.send_nack = false;
         self.block_counter = 0;
         self.last_cmd = 0;
-        self.shared.set_connected(false);
-        lock(&self.shared.key_bytes).clear();
+        self.status.set_connected(false);
+        self.set_key_bytes(Vec::new());
     }
 
     pub fn stop_frequent(&mut self) {
-        self.shared.frequent.store(0, SeqCst);
+        self.frequent = 0;
         self.rec_frequent_len = 0;
     }
 
@@ -427,7 +328,7 @@ impl Comm {
     }
 
     fn set_key_bytes(&self, k: Vec<u8>) {
-        *lock(&self.shared.key_bytes) = k;
+        self.status.set_key_bytes(k);
     }
 
     fn text(&self, m: &str) {
@@ -448,63 +349,73 @@ impl Comm {
 
     // ---- requests ----------------------------------------------------------------------------
 
-    /// Handles a request: answer and next command
-    fn serve(
-        &mut self,
-        command: Command,
-        len: usize,
-    ) -> (Option<Result<Vec<u8>, ErrorCode>>, Command) {
-        let mut result;
-        match command {
-            Command::SingleTransmit => {
-                result = Some(if self.shared.frequent() != 0 {
-                    if self.rec_frequent_len == 0 {
-                        let _ = self.frequent_trans();
-                    }
-                    let n = if self.shared.connected() {
-                        std::mem::take(&mut self.rec_frequent_len)
-                    } else {
-                        0
-                    };
-                    // the old content of the buffer can show up in the trace
-                    self.rec_thread[..n].copy_from_slice(&self.rec_frequent[..n]);
-                    Ok(self.rec_frequent[..n].to_vec())
-                } else {
-                    let mut send = std::mem::take(&mut self.send_thread);
-                    let mut rec = std::mem::take(&mut self.rec_thread);
-                    let r = self.trans(&mut send, len, &mut rec);
-                    let r = r.map(|n| rec[..n].to_vec());
-                    (self.send_thread, self.rec_thread) = (send, rec);
-                    r
-                });
+    /// Transmits a telegram or, without one, the last one again.  In frequent mode it returns the last
+    /// answer instead.
+    pub fn transmit(&mut self, send: Option<Vec<u8>>) -> Result<Vec<u8>, ErrorCode> {
+        self.store(send);
+        let r = if self.frequent != 0 {
+            if self.rec_frequent_len == 0 {
+                let _ = self.frequent_trans();
             }
-            Command::FrequentMode => {
-                result = Some(Ok(Vec::new()));
-                if len == 0 {
-                    self.stop_frequent();
-                } else if !self.has_frequent() {
-                    result = Some(Err(IFH(6)));
-                } else {
-                    self.send_frequent[..len].copy_from_slice(&self.send_thread[..len]);
-                    self.shared.frequent.store(len, SeqCst);
-                    self.rec_frequent_len = 0;
-                }
-            }
-            Command::Exit => {
-                self.finish_trans();
-                return (None, Command::Idle);
-            }
-            Command::Idle | Command::IdleTransmit => return (None, command),
-        }
-        let busy = self.shared.frequent() != 0 || self.has_idle();
-        (
-            result,
-            if busy {
-                Command::IdleTransmit
+            let n = if self.status.connected() {
+                std::mem::take(&mut self.rec_frequent_len)
             } else {
-                Command::Idle
-            },
-        )
+                0
+            };
+            // the old content of the buffer can show up in the trace
+            self.rec_thread[..n].copy_from_slice(&self.rec_frequent[..n]);
+            Ok(self.rec_frequent[..n].to_vec())
+        } else {
+            let mut send = std::mem::take(&mut self.send_thread);
+            let mut rec = std::mem::take(&mut self.rec_thread);
+            let r = self.trans(&mut send, self.last_send.len(), &mut rec);
+            let r = r.map(|n| rec[..n].to_vec());
+            (self.send_thread, self.rec_thread) = (send, rec);
+            r
+        };
+        self.update_busy();
+        r
+    }
+
+    /// Starts the frequent mode, or ends it if there is no telegram.
+    pub fn set_frequent(&mut self, send: Vec<u8>) -> Step {
+        let len = send.len();
+        self.store(Some(send));
+        let r = if len == 0 {
+            self.stop_frequent();
+            Ok(())
+        } else if !self.has_frequent() {
+            Err(IFH(6))
+        } else {
+            self.send_frequent[..len].copy_from_slice(&self.send_thread[..len]);
+            self.frequent = len;
+            self.rec_frequent_len = 0;
+            Ok(())
+        };
+        self.update_busy();
+        r
+    }
+
+    /// Keeps the rest of the buffer, because lengths in telegrams can be wrong.
+    fn store(&mut self, send: Option<Vec<u8>>) {
+        if let Some(s) = send {
+            self.last_send = s;
+        }
+        self.send_thread[..self.last_send.len()].copy_from_slice(&self.last_send);
+    }
+
+    fn update_busy(&mut self) {
+        self.busy = self.frequent != 0 || self.has_idle();
+    }
+
+    /// What is to do if there is no request; an error ends that.
+    pub fn idle(&mut self) {
+        let r = if self.frequent == 0 {
+            self.idle_trans()
+        } else {
+            self.frequent_trans()
+        };
+        self.busy = r.is_ok();
     }
 
     /// `ParIdleFunc != null`
@@ -538,27 +449,18 @@ impl Comm {
         if self.p.protocol.is_none() {
             return Err(IFH(6));
         }
-        let repeats = if self.retries {
-            self.shared.repeats.load(SeqCst)
-        } else {
-            0
-        };
+        let mut repeats = if self.retries { self.repeats } else { 0 }.wrapping_add(1) as u64;
+        if self.is_edic() {
+            repeats += self.add_retries as u64;
+        }
         let mut result = Ok(0);
-        let mut i = 0;
-        while i < repeats.wrapping_add(1) as i64
-            + if self.is_edic() {
-                self.shared.add_retries.load(SeqCst) as i64
-            } else {
-                0
-            }
-        {
+        for _ in 0..repeats {
             result = self.trans_protocol(send, len, rec);
             match result {
                 Ok(_) => return result,
                 Err(e) if e == IFH(3) || e == IFH(11) || len == 0 => break,
                 Err(_) => {}
             }
-            i += 1;
         }
         // hide interface error
         result.map_err(|e| if e == IFH(11) { IFH(10) } else { e })
@@ -599,7 +501,7 @@ impl Comm {
 
     /// `ObdFrequentTrans`
     fn frequent_trans(&mut self) -> Step {
-        let len = self.shared.frequent();
+        let len = self.frequent;
         let needs_connection = matches!(
             self.p.protocol,
             Some(Protocol::Concept3 { .. } | Protocol::Edic(Transport::KLine))
@@ -607,7 +509,7 @@ impl Comm {
         if !self.has_frequent() {
             return Err(IFH(14));
         }
-        if (needs_connection && !self.shared.connected()) || len == 0 {
+        if (needs_connection && !self.status.connected()) || len == 0 {
             return Err(IFH(9));
         }
         let mut send = std::mem::take(&mut self.send_frequent);
@@ -625,7 +527,7 @@ impl Comm {
                     KwpMode::Undefined => Err(IFH(14)),
                 };
                 if r.is_err() && self.kwp_mode != KwpMode::Undefined {
-                    self.shared.set_connected(false);
+                    self.status.set_connected(false);
                 }
                 r
             }
@@ -636,16 +538,16 @@ impl Comm {
     }
 
     /// `ObdFinishTrans`
-    fn finish_trans(&mut self) {
+    pub fn finish_trans(&mut self) {
         match self.p.protocol {
             Some(Protocol::Kwp1281 { .. }) => self.finish_kwp1281(),
             Some(Protocol::Concept3 { .. }) => drop(self.finish_concept3()),
-            Some(Protocol::Edic(Transport::KLine)) if self.shared.connected() => {
+            Some(Protocol::Edic(Transport::KLine)) if self.status.connected() => {
                 match self.kwp_mode {
                     KwpMode::Kwp2000 => {
                         let mut tel = [0x81, self.edic.ecu, self.edic.tester, 0x82, 0x00];
                         let _ = self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel, 4, rec, false));
-                        self.shared.set_connected(false);
+                        self.status.set_connected(false);
                     }
                     KwpMode::Kwp1281 => self.finish_kwp1281(),
                     KwpMode::Undefined => {}
@@ -1171,7 +1073,7 @@ impl Comm {
     /// `TransKwp2000`: EDIC K-line with automatic detection of KWP2000 and KWP1281
     fn trans_kwp2000(&mut self, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
         let mut keys = None;
-        if !self.shared.connected() {
+        if !self.status.connected() {
             keys = Some(self.connect_kwp2000()?);
         }
         match self.kwp_mode {
@@ -1199,11 +1101,12 @@ impl Comm {
         self.kwp1281_auto = self.has_auto_kwp1281();
         self.send_nack = false;
         self.set_key_bytes(Vec::new());
-        let delay = self.shared.init_delay.swap(KWP1281_INIT_LONG_DELAY, SeqCst);
+        let delay = std::mem::replace(&mut self.init_delay, KWP1281_INIT_LONG_DELAY);
         let auto = if self.kwp1281_auto { "True" } else { "False" };
         self.log.ifh(|| format!("Kwp1281Auto: {auto}"));
-        self.log.ifh(|| format!("Delay time: {delay}"));
-        while younger(self.last_comm, millis(delay)) {
+        self.log
+            .ifh(|| format!("Delay time: {}", delay.as_millis()));
+        while younger(self.last_comm, delay) {
             sleep(Duration::from_millis(10));
         }
         let dtr = self.p.send_dtr;
@@ -1238,7 +1141,7 @@ impl Comm {
         ];
         sleep(w4a);
         if !self.has_auto_baud_rate() && !self.answer_key_byte() {
-            self.shared.set_connected(false);
+            self.status.set_connected(false);
             return self.fail("*** Sending key byte response failed", 3);
         }
         self.last_comm = now();
@@ -1255,8 +1158,8 @@ impl Comm {
         self.text("Valid K-LINE response has been detected");
         if mismatch {
             self.text("*** SGBD protocol mismatch");
-            self.shared.set_connected(false);
-            self.shared.set_retry(Some(KWP1281_INIT_SHORT_DELAY), 3);
+            self.status.set_connected(false);
+            self.set_retry(Some(KWP1281_INIT_SHORT_DELAY), 3);
             return Err(IFH(10));
         }
         Ok(keys)
@@ -1271,7 +1174,7 @@ impl Comm {
         if self.edic.wake != ones(b) {
             return self.fail("*** Invalid wake address received", 9);
         }
-        self.shared.set_connected(true);
+        self.status.set_connected(true);
         self.set_key_bytes(keys.to_vec());
         self.log.data(keys, "ID bytes");
         Ok(())
@@ -1295,7 +1198,7 @@ impl Comm {
     }
 
     fn idle_kwp2000(&mut self) -> Step {
-        if !self.shared.connected() {
+        if !self.status.connected() {
             return Err(IFH(9));
         }
         match self.kwp_mode {
@@ -1321,7 +1224,7 @@ impl Comm {
         let mut tel = padded(telegram);
         let r = self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel, telegram.len(), rec, false));
         if r.is_err() {
-            self.shared.set_connected(false);
+            self.status.set_connected(false);
         }
         r.map(drop)
     }
@@ -1590,7 +1493,7 @@ impl Comm {
         len: usize,
         rec: &mut [u8],
     ) -> Outcome {
-        if !self.shared.connected() {
+        if !self.status.connected() {
             while younger(self.last_comm, self.p.timing.answer) {
                 sleep(Duration::from_millis(10));
             }
@@ -1606,18 +1509,18 @@ impl Comm {
                 }
             }
             self.last_comm = now();
-            self.shared.set_connected(true);
+            self.status.set_connected(true);
         }
         let r = self.kwp2000_telegram(send, len, rec, true);
         match r {
-            Err(_) => self.shared.set_connected(false),
+            Err(_) => self.status.set_connected(false),
             Ok(_) => self.last_comm = now(),
         }
         r
     }
 
     fn idle_kwp2000_bmw(&mut self, keep_alive: &KeepAlive) -> Step {
-        if !self.shared.connected() {
+        if !self.status.connected() {
             return Err(IFH(9));
         }
         if younger(self.last_comm, keep_alive.interval) {
@@ -1677,7 +1580,7 @@ impl Comm {
             }
             self.send_with_echo(&send[..n], rec, true)?;
         }
-        let answer = [self.shared.answer_len(0), self.shared.answer_len(1)];
+        let answer = self.answer_len.map(i32::from);
         let head = if answer[0] < 0 {
             1 - answer[0]
         } else {
@@ -1731,7 +1634,7 @@ impl Comm {
             return self.fail("*** Invalid send data length", 41);
         }
         let mut keys = None;
-        if !self.shared.connected() {
+        if !self.status.connected() {
             self.send_nack = false;
             self.set_key_bytes(Vec::new());
             while younger(self.last_comm, KWP1281_INIT_DELAY) {
@@ -1794,7 +1697,7 @@ impl Comm {
         let r = self.send_block(log);
         self.last_comm = now();
         if r.is_err() {
-            self.shared.set_connected(false);
+            self.status.set_connected(false);
         }
         r
     }
@@ -1804,7 +1707,7 @@ impl Comm {
         let r = self.receive_block(log, Duration::ZERO);
         self.last_comm = now();
         if r.is_err() {
-            self.shared.set_connected(false);
+            self.status.set_connected(false);
             return r;
         }
         self.block_counter = self.block_counter.wrapping_add(1);
@@ -1813,7 +1716,7 @@ impl Comm {
     }
 
     fn idle_kwp1281(&mut self) -> Step {
-        if !self.shared.connected() {
+        if !self.status.connected() {
             return Err(IFH(9));
         }
         if younger(self.last_comm, Duration::from_millis(500)) {
@@ -1826,7 +1729,7 @@ impl Comm {
     }
 
     fn finish_kwp1281(&mut self) {
-        if self.shared.connected() {
+        if self.status.connected() {
             let _ = self.process_kwp1281(
                 &[0x03, 0x00, KWP1281_END_OUTPUT],
                 3,
@@ -1834,7 +1737,7 @@ impl Comm {
                 None,
                 true,
             );
-            self.shared.set_connected(false);
+            self.status.set_connected(false);
         }
     }
 
@@ -1853,7 +1756,7 @@ impl Comm {
         if self.is_edic() || self.last_cmd != KWP1281_ACK {
             self.append_block(keys);
         }
-        self.shared.set_connected(true);
+        self.status.set_connected(true);
         Ok(())
     }
 
@@ -1874,7 +1777,7 @@ impl Comm {
         let max_blocks = if self.is_edic() {
             i32::MAX
         } else {
-            self.shared.answer_len(0)
+            self.answer_len[0].into()
         };
         self.send_nack = false;
         let mut wait_count = 0;
@@ -1906,7 +1809,7 @@ impl Comm {
             if wait_to_send && !self.send_nack {
                 wait_count += 1;
                 if wait_count > 1000 {
-                    self.shared.set_connected(false);
+                    self.status.set_connected(false);
                     return self.fail("*** Wait for first ACK failed", 9);
                 }
             }
@@ -1918,7 +1821,7 @@ impl Comm {
             self.send_numbered(true)?;
             if data_valid && len == 3 && send[2] == KWP1281_END_OUTPUT {
                 self.text("Disconnect");
-                self.shared.set_connected(false);
+                self.status.set_connected(false);
                 return Ok(0);
             }
             self.receive_numbered(true)?;
@@ -2133,7 +2036,7 @@ impl Comm {
 
     fn trans_concept3(&mut self, wake: u8, rec: &mut [u8]) -> Outcome {
         let mut keys = None;
-        if !self.shared.connected() {
+        if !self.status.connected() {
             self.set_key_bytes(Vec::new());
             while younger(self.last_comm, KWP1281_INIT_DELAY) {
                 sleep(Duration::from_millis(10));
@@ -2148,7 +2051,7 @@ impl Comm {
                 return self.abort_concept3("*** Invalid baud rate", 9);
             }
             self.text("Baud rate 9.6k detected");
-            self.shared.set_connected(true);
+            self.status.set_connected(true);
             self.last_comm = now();
             if !self.receive_kwp(0, 3, both(Duration::from_millis(200))) {
                 return self.abort_concept3("*** No key bytes received", 9);
@@ -2196,7 +2099,7 @@ impl Comm {
         if !self.receive_kwp(0, 1, both(self.p.timing.answer)) {
             return Err((0, "*** No header byte"));
         }
-        let expected = self.shared.answer_len(0);
+        let expected = self.answer_len[0].into();
         let mut n = 1;
         while n < self.kwp.len() {
             // without exact timing the end of the telegram can't be detected
@@ -2218,7 +2121,7 @@ impl Comm {
     }
 
     fn idle_concept3(&mut self) -> Step {
-        if !self.shared.connected() {
+        if !self.status.connected() {
             return Err(IFH(9));
         }
         if self.receive_concept3().is_err() {
@@ -2230,7 +2133,7 @@ impl Comm {
     }
 
     fn finish_concept3(&mut self) -> Step {
-        self.shared.set_connected(false);
+        self.status.set_connected(false);
         if !self.configure(LineProtocol::Uart, 10400, false) {
             return self.fail("*** Set baud rate failed", 41);
         }

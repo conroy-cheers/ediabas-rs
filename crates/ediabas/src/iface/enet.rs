@@ -16,7 +16,7 @@ use crate::dotnet::{eq_ignore_case, is_white, starts_with_ignore_case};
 use crate::error::ErrorCode;
 use crate::format::string_to_value;
 use crate::ini::IniFile;
-use crate::log::LogLevel;
+use crate::log::{Log, LogLevel};
 use crate::settings::{settings, Setting};
 use crate::simfile::SimAddr;
 use std::io::{Read, Write};
@@ -30,7 +30,7 @@ const CONTROL_PORT: u16 = 6811;
 const DOIP_PORT: u16 = 13400;
 const SSL_PORT: u16 = 3496;
 /// If the program has not set any
-const DEFAULT_PARAMETER: CommParameter = CommParameter::BmwFast(
+const DEFAULT_TIMES: (Duration, Retry) = (
     Duration::from_millis(1200),
     Retry {
         time: Duration::from_millis(5000),
@@ -266,19 +266,74 @@ enum CommParameter {
 }
 
 impl CommParameter {
-    fn is_valid(self) -> bool {
-        matches!(self, CommParameter::BmwFast(..))
+    fn set(&mut self, name: &str, set: &Enet, log: &Log, words: Option<Vec<u32>>) -> Result<()> {
+        let Some(words) = words else {
+            *self = CommParameter::Missing;
+            return Ok(());
+        };
+        *self = CommParameter::Rejected;
+        if words.is_empty() {
+            return Err(IFH(41).into());
+        }
+        log_words(log, &words, || {
+            format!(
+                "{name} CommParameter Host={}, Tester=0x{:02X}, DiagPort={}, ControlPort={}",
+                set.host, set.tester_address, set.diagnostic_port, set.control_port
+            )
+        });
+        let (answer, pending) = params::bmw_fast_times(&words).ok_or(IFH(41))?;
+        *self = CommParameter::BmwFast(answer, pending);
+        Ok(())
+    }
+
+    /// The parameters for a transmission, `None` after wrong ones
+    fn times(self, log: &Log) -> Option<(Duration, Retry)> {
+        match self {
+            CommParameter::Missing => {
+                log.write(LogLevel::Info, || {
+                    "TransmitData with default CommParameter".into()
+                });
+                Some(DEFAULT_TIMES)
+            }
+            CommParameter::Rejected => None,
+            CommParameter::BmwFast(answer, pending) => Some((answer, pending)),
+        }
+    }
+}
+
+/// `InterfaceName`
+fn interface_name(rplus: Option<&str>) -> String {
+    rplus.map_or("ENET".into(), |s| format!("RPLUS:{s}"))
+}
+
+/// Creates an interface.  `rplus`: name of an RPLUS interface
+pub(crate) fn create(
+    rplus: Option<String>,
+    set: Enet,
+    session: Session,
+    config: &Config,
+    ini_file: Option<&str>,
+    simulation: Option<Simulation>,
+) -> Box<dyn EdInterface> {
+    let i = EnetInterface::new(rplus, set, session, config, ini_file);
+    match simulation {
+        Some(simulation) => Box::new(EnetSimulation {
+            session: i.session,
+            rplus: i.rplus,
+            set: i.set,
+            parameter: CommParameter::Missing,
+            simulation,
+        }),
+        None => Box::new(i),
     }
 }
 
 pub(crate) struct EnetInterface {
     session: Session,
-    sim: Simulation,
     rplus: Option<String>,
     set: Enet,
     paths: Paths,
     parameter: CommParameter,
-    answer_len: [i16; 2],
     repeats: u32,
     nr78: Vec<(u8, u32)>,
 
@@ -335,12 +390,10 @@ impl EnetInterface {
         }
         let mut i = EnetInterface {
             session,
-            sim: Simulation::default(),
             rplus,
             set,
             paths,
             parameter: CommParameter::Missing,
-            answer_len: [0; 2],
             repeats: 0,
             nr78: Vec::new(),
             rx: Arc::default(),
@@ -708,10 +761,6 @@ impl EnetInterface {
         }
     }
 
-    fn simulated(&self) -> bool {
-        self.session.simulation.is_some()
-    }
-
     // ---- secured connections -------------------------------------------------------------------
 
     /// Loads the trusted certificates, the key of this computer, and the certificates for the
@@ -816,16 +865,6 @@ impl EnetInterface {
 
     /// `DoIpAuthenticate`
     fn authenticate(&mut self) -> Result<bool> {
-        let parameter = std::mem::replace(
-            &mut self.parameter,
-            CommParameter::BmwFast(Duration::ZERO, Retry::default()),
-        );
-        let r = self.authenticate_steps();
-        self.parameter = parameter;
-        r
-    }
-
-    fn authenticate_steps(&mut self) -> Result<bool> {
         let request = [0x82, GATEWAY, 0xF1, 0x29, 0x08];
         let Some(config) = self.auth_step(&request, 3, ["conf request", "conf response"])? else {
             return Ok(false);
@@ -886,7 +925,7 @@ impl EnetInterface {
         min_len: usize,
         [sent, received]: [&str; 2],
     ) -> Result<Option<Answer>> {
-        let Ok(answer) = self.transmit_once(request)? else {
+        let Ok(answer) = self.transmit_once(request, Default::default())? else {
             self.log(|| format!("*** Sending DoIp auth {sent} failed"));
             return Ok(None);
         };
@@ -1312,7 +1351,11 @@ impl EnetInterface {
     }
 
     /// `TransKwp2000`
-    fn transmit_once(&mut self, send: &[u8]) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
+    fn transmit_once(
+        &mut self,
+        send: &[u8],
+        (answer, pending): (Duration, Retry),
+    ) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
         if !send.is_empty() {
             self.nr78.clear();
             let tel = &send[..bmw_fast_len(send)?];
@@ -1332,10 +1375,6 @@ impl EnetInterface {
                 return Ok(Err(code));
             }
         }
-        let (answer, pending) = match self.parameter {
-            CommParameter::BmwFast(t, r) => (t, r),
-            _ => Default::default(),
-        };
         loop {
             let icom = self.host.as_ref().is_some_and(|h| h.kind == ConnType::Icom);
             let timeout = if self.nr78.is_empty() {
@@ -1395,37 +1434,25 @@ impl EnetInterface {
         self.log(|| text);
     }
 
-    fn transmit_with_parameter(&mut self, send: &[u8]) -> Result<Vec<u8>> {
-        if self.simulated() {
-            let addr = SimAddr::default();
-            let r = self
-                .sim
-                .transmit(&self.session.log, send, addr, self.parameter.is_valid())?;
-            return Ok(r.ok_or(IFH(9))?);
-        }
-        self.ensure_connection()?;
-        let r = self.transmit(send)?;
-        if r == Err(IFH(3)) {
-            self.reconnect_required = true;
-        }
-        Ok(r?)
-    }
-
     /// `ObdTrans`
-    fn transmit(&mut self, send: &[u8]) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
+    fn transmit(
+        &mut self,
+        send: &[u8],
+        times: Option<(Duration, Retry)>,
+    ) -> Result<std::result::Result<Vec<u8>, ErrorCode>> {
         if !self.online() {
             return Ok(Err(IFH(19)));
         }
-        if !self.parameter.is_valid() {
+        let Some(times) = times else {
             return Ok(Err(IFH(3)));
-        }
+        };
         let mut left = if self.session.live.retries {
             self.repeats
         } else {
             0
         };
         loop {
-            let r = self.transmit_once(send)?;
+            let r = self.transmit_once(send, times)?;
             if r.is_ok() || r == Err(IFH(3)) || send.is_empty() || left == 0 {
                 return Ok(r);
             }
@@ -1584,78 +1611,41 @@ pub(super) fn parse_ip(s: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(high | *last as u32))
 }
 
+const VERSION: u32 = 0x0707;
+const PORT_VALUE: u32 = 0x0301;
+
 impl EdInterface for EnetInterface {
     fn session(&mut self) -> &mut Session {
         &mut self.session
     }
-    fn sim(&self) -> &Simulation {
-        &self.sim
-    }
-    fn sim_mut(&mut self) -> &mut Simulation {
-        &mut self.sim
+    fn simulation(&mut self) -> Option<&mut Simulation> {
+        None
     }
 
     fn connect(&mut self) -> Result<()> {
         self.repeats = 0;
         self.parameter = CommParameter::Missing;
-        self.answer_len = [0; 2];
-        let kind = self.interface_type().to_string();
-        self.sim.load_interface(&mut self.session, &kind);
-        if self.simulated() {
-            return Ok(());
-        }
         // a failed connection is not an error yet, the first transmission raises it
         self.connect_net(false).map(drop)
     }
 
     fn disconnect(&mut self) -> Result<()> {
-        self.sim.unload_interface();
-        if !self.simulated() {
-            self.disconnect_net(false);
-        }
+        self.disconnect_net(false);
         Ok(())
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.set_comm_parameter(None)
-    }
-
-    fn boot(&mut self) -> Result<()> {
-        self.set_comm_parameter(None)
     }
 
     fn connected(&self) -> bool {
-        if self.simulated() {
-            self.sim.connected
-        } else {
-            self.is_connected()
-        }
+        self.is_connected()
     }
 
     fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
-        if self.parameter == CommParameter::Missing {
-            self.session.log.write(LogLevel::Info, || {
-                "TransmitData with default CommParameter".into()
-            });
-            // the next transmission starts with the default again
-            self.parameter = DEFAULT_PARAMETER;
-            let r = self.transmit_with_parameter(send);
-            self.parameter = CommParameter::Missing;
-            return r;
+        let times = self.parameter.times(&self.session.log);
+        self.ensure_connection()?;
+        let r = self.transmit(send, times)?;
+        if r == Err(IFH(3)) {
+            self.reconnect_required = true;
         }
-        self.transmit_with_parameter(send)
-    }
-
-    fn transmit_frequent(&mut self, _send: &[u8]) -> Result<()> {
-        Ok(())
-    }
-
-    fn receive_frequent(&mut self) -> Result<Vec<u8>> {
-        Ok(Vec::new())
-    }
-
-    fn stop_frequent(&mut self) -> Result<()> {
-        Ok(())
+        Ok(r?)
     }
 
     fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
@@ -1664,9 +1654,7 @@ impl EdInterface for EnetInterface {
     }
 
     fn transmit_cancel(&mut self, cancel: bool) {
-        if !self.simulated() {
-            self.rx.cancel.store(cancel, Ordering::Relaxed);
-        }
+        self.rx.cancel.store(cancel, Ordering::Relaxed);
     }
 
     fn set_comm_repeats(&mut self, repeats: u32) {
@@ -1674,33 +1662,12 @@ impl EdInterface for EnetInterface {
     }
 
     fn set_comm_parameter(&mut self, par: Option<Vec<u32>>) -> Result<()> {
-        self.answer_len = [0; 2];
         self.nr78.clear();
-        let Some(words) = par else {
-            self.parameter = CommParameter::Missing;
-            return Ok(());
-        };
-        self.parameter = CommParameter::Rejected;
-        if words.is_empty() {
-            return Err(IFH(41).into());
-        }
-        log_words(&self.session.log, &words, || {
-            format!(
-                "{} CommParameter Host={}, Tester=0x{:02X}, DiagPort={}, ControlPort={}",
-                self.interface_name(),
-                self.set.host,
-                self.set.tester_address,
-                self.set.diagnostic_port,
-                self.set.control_port
-            )
-        });
-        let (answer, pending) = params::bmw_fast_times(&words).ok_or(IFH(41))?;
-        self.parameter = CommParameter::BmwFast(answer, pending);
-        Ok(())
+        let name = self.interface_name();
+        self.parameter.set(&name, &self.set, &self.session.log, par)
     }
 
     fn set_comm_answer_len(&mut self, len: [i16; 2]) {
-        self.answer_len = len;
         log_answer_len(&self.session.log, len);
     }
 
@@ -1708,16 +1675,10 @@ impl EdInterface for EnetInterface {
         "ENET"
     }
     fn interface_version(&self) -> u32 {
-        0x0707
+        VERSION
     }
     fn interface_name(&self) -> String {
-        self.rplus
-            .as_ref()
-            .map_or("ENET".into(), |s| format!("RPLUS:{s}"))
-    }
-
-    fn key_bytes(&mut self) -> Result<Vec<u8>> {
-        Ok(Vec::new())
+        interface_name(self.rplus.as_deref())
     }
 
     fn state(&mut self) -> Result<Vec<u8>> {
@@ -1726,25 +1687,19 @@ impl EdInterface for EnetInterface {
     }
 
     fn loop_test(&mut self) -> Result<bool> {
-        self.session.log.ifh(|| "Loop test".into());
+        self.session.log.text("Loop test");
         self.check_connected()?;
         Ok(false)
     }
 
     fn battery_voltage(&mut self) -> Result<i32> {
-        self.session.log.ifh(|| "Read battery voltage".into());
-        if self.simulated() {
-            return self.sim.ubat();
-        }
+        self.session.log.text("Read battery voltage");
         self.check_connected()?;
         Ok(self.set.battery_voltage)
     }
 
     fn ignition_voltage(&mut self) -> Result<i32> {
-        self.session.log.ifh(|| "Read ignition voltage".into());
-        if self.simulated() {
-            return self.sim.ignition();
-        }
+        self.session.log.text("Read ignition voltage");
         self.ensure_connection()?;
         self.check_connected()?;
         match self.read_ignition() {
@@ -1754,6 +1709,96 @@ impl EdInterface for EnetInterface {
     }
 
     fn get_port(&mut self, _index: u32) -> u32 {
-        0x0301
+        PORT_VALUE
+    }
+}
+
+/// An ENET interface without a vehicle
+struct EnetSimulation {
+    session: Session,
+    rplus: Option<String>,
+    set: Enet,
+    parameter: CommParameter,
+    simulation: Simulation,
+}
+
+impl EdInterface for EnetSimulation {
+    fn session(&mut self) -> &mut Session {
+        &mut self.session
+    }
+    fn simulation(&mut self) -> Option<&mut Simulation> {
+        Some(&mut self.simulation)
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        self.parameter = CommParameter::Missing;
+        self.simulation.load_interface(&mut self.session, "ENET");
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> Result<()> {
+        self.simulation.unload_interface();
+        Ok(())
+    }
+
+    fn connected(&self) -> bool {
+        self.simulation.connected
+    }
+
+    fn transmit_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
+        let log = &self.session.log;
+        let bmw_fast = self.parameter.times(log).is_some();
+        let addr = SimAddr::default();
+        let r = self.simulation.transmit(log, send, addr, bmw_fast)?;
+        Ok(r.ok_or(IFH(9))?)
+    }
+
+    fn raw_data(&mut self, send: &[u8]) -> Result<Vec<u8>> {
+        self.session.log.data(send, "Send Raw");
+        Ok(Vec::new())
+    }
+
+    fn set_comm_parameter(&mut self, par: Option<Vec<u32>>) -> Result<()> {
+        let name = self.interface_name();
+        self.parameter.set(&name, &self.set, &self.session.log, par)
+    }
+
+    fn set_comm_answer_len(&mut self, len: [i16; 2]) {
+        log_answer_len(&self.session.log, len);
+    }
+
+    fn interface_type(&self) -> &str {
+        "ENET"
+    }
+    fn interface_version(&self) -> u32 {
+        VERSION
+    }
+    fn interface_name(&self) -> String {
+        interface_name(self.rplus.as_deref())
+    }
+
+    fn state(&mut self) -> Result<Vec<u8>> {
+        self.simulation.check()?;
+        Ok(Vec::new())
+    }
+
+    fn loop_test(&mut self) -> Result<bool> {
+        self.session.log.text("Loop test");
+        self.simulation.check()?;
+        Ok(false)
+    }
+
+    fn battery_voltage(&mut self) -> Result<i32> {
+        self.session.log.text("Read battery voltage");
+        self.simulation.ubat()
+    }
+
+    fn ignition_voltage(&mut self) -> Result<i32> {
+        self.session.log.text("Read ignition voltage");
+        self.simulation.ignition()
+    }
+
+    fn get_port(&mut self, _index: u32) -> u32 {
+        PORT_VALUE
     }
 }
