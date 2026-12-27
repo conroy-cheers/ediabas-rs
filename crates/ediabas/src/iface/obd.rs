@@ -5,7 +5,7 @@ use super::comm::{
 };
 use super::line::{LineFeatures, LineProtocol};
 use super::params::{
-    Adapter, EdicCommand, KeepAlive, Parameters, Protocol, Retry, Timing, Transport,
+    Adapter, EdicCommand, Parameters, Protocol, Retry, TesterPresent, Timing, Transport,
     DEFAULT_ANSWER_TIME,
 };
 use super::vehicle::Vehicle;
@@ -490,14 +490,15 @@ impl ObdInterface {
         Ok(true)
     }
 
-    fn set_keep_alive(&mut self, interval: Duration, telegram: Option<Vec<u8>>) -> Result<()> {
-        self.edic.keep_alive.interval = interval;
+    fn set_keep_alive(&mut self, interval: Duration, telegram: TesterPresent) -> Result<()> {
+        let keep_alive = &mut self.edic.keep_alive;
+        keep_alive.interval = interval;
         self.session
             .log
             .ifh(|| format!("EDIC Tester present time: {}", interval.as_millis()));
-        let telegram = telegram.ok_or(Failure::Malformed)?;
-        self.session.log.data(&telegram, "EDIC tester present");
-        self.edic.keep_alive = KeepAlive { interval, telegram };
+        telegram.store(&mut keep_alive.telegram)?;
+        let log = &self.session.log;
+        log.data(&keep_alive.telegram, "EDIC tester present");
         Ok(())
     }
 

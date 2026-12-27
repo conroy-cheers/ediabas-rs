@@ -400,6 +400,36 @@ impl Parameters {
     }
 }
 
+/// Tester present telegram in the parameters of an EDIC command
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TesterPresent {
+    len: usize,
+    /// Shorter than `len` if the parameters end before
+    bytes: Vec<u8>,
+}
+
+impl TesterPresent {
+    /// `w` starts with the first byte, the length is a byte somewhere before.
+    fn new(w: &[u32], len: u32) -> Self {
+        let len = len as u8 as usize;
+        TesterPresent {
+            len,
+            bytes: telegram(&w[..len.min(w.len())]),
+        }
+    }
+
+    /// Replaces the telegram in use.  If this one is cut off that is an error, but what is there takes
+    /// effect; the rest is left from before.
+    pub fn store(self, telegram: &mut Vec<u8>) -> Result<(), Failure> {
+        telegram.resize(self.len, 0);
+        telegram[..self.bytes.len()].copy_from_slice(&self.bytes);
+        if self.bytes.len() < self.len {
+            return Err(Failure::Malformed);
+        }
+        Ok(())
+    }
+}
+
 /// Commands to an EDIC in the place of telegrams, selected by the second answer length
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EdicCommand {
@@ -413,8 +443,7 @@ pub(crate) enum EdicCommand {
         /// P1 to P4 of ISO 14230
         p: [Duration; 4],
         interval: Duration,
-        /// `None`: it is cut off.
-        telegram: Option<Vec<u8>>,
+        telegram: TesterPresent,
     },
     WakeAddress(u8),
     Tp20 {
@@ -431,8 +460,7 @@ pub(crate) enum EdicCommand {
         /// Extended P2
         pending: Duration,
         interval: Duration,
-        /// `None`: it is cut off.
-        telegram: Option<Vec<u8>>,
+        telegram: TesterPresent,
     },
     /// Without a function here
     Other,
@@ -448,8 +476,6 @@ impl EdicCommand {
                 .wrapping_add(w[i + 2] << 16)
                 .wrapping_add(w[i + 3] << 24)
         };
-        // the length is a byte in front of the telegram
-        let tel = |at: usize, len: u32| w.get(at..at + len as u8 as usize).map(telegram);
         Ok(match command {
             1 if is(89, 0x81) => EdicCommand::KLine {
                 tester: w[88] as u8,
@@ -457,7 +483,7 @@ impl EdicCommand {
                 w: std::array::from_fn(|i| ms(word(23 + 2 * i))),
                 p: std::array::from_fn(|i| ms(word(35 + 2 * i))),
                 interval: ms(word(60)),
-                telegram: tel(49, w[47]),
+                telegram: TesterPresent::new(&w[49..], w[47]),
             },
             2 if is(6, 0x81) => {
                 let wake = w[5] as u8 & 0x7F;
@@ -479,7 +505,7 @@ impl EdicCommand {
                 answer: ms(long(48)),
                 pending: ms(long(56)),
                 interval: ms(word(72)),
-                telegram: tel(77, w[76]),
+                telegram: TesterPresent::new(&w[77..], w[76]),
             },
             0 | 0x10 | 0x82 | 0x84 => EdicCommand::Transmit,
             _ => EdicCommand::Other,
@@ -643,7 +669,9 @@ mod tests {
             panic!("{c:?}")
         };
         assert_eq!(interval, millis(0x110));
-        assert_eq!(telegram, Some(vec![0x3E, 0x01]));
+        let mut used = vec![1; 60];
+        assert_eq!(telegram.store(&mut used), Ok(()));
+        assert_eq!(used, [0x3E, 0x01]);
         assert_eq!(
             EdicCommand::parse(2, &w, &[]),
             Ok(EdicCommand::WakeAddress(0xC4))
@@ -652,7 +680,12 @@ mod tests {
         assert_eq!(EdicCommand::parse(0x82, &w, &[]), Ok(EdicCommand::Transmit));
         w[47] = 60;
         let c = EdicCommand::parse(1, &w, &[]).unwrap();
-        assert!(matches!(c, EdicCommand::KLine { telegram: None, .. }));
+        let EdicCommand::KLine { telegram, .. } = c else {
+            panic!("{c:?}")
+        };
+        // the parameters end after 51 bytes
+        assert_eq!(telegram.store(&mut used), Err(Failure::Malformed));
+        assert_eq!((used.len(), &used[..3]), (60, &[0x3E, 0x01, 0][..]));
         w[4] = 0xAA;
         let send = [0xAA; 15];
         assert_eq!(EdicCommand::parse(0x91, &w, &send), Err(Failure::Malformed));
