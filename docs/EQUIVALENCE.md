@@ -44,11 +44,24 @@ its IL as in section 4 or by tests.
 * Exceptions raised inside the .NET library: the text is reproduced where the fuzzers found it, otherwise not. Texts
   of socket exceptions differ.
 * The original keeps a pointer to the last created instance in its static register list. Several instances at a
-  time are independent here.
+  time are independent here. Shared memory and kept connections belong to an `Environment` instead of the process.
 * Numbers with a currency symbol in configuration values are not accepted.
 * The ENET control connection is closed at the next use, not by a two-second timer.
 * `ediabastest` prints no stack traces. Result names are sorted like ICU does for ASCII; other characters by code point.
 * Transports that are not ported: see `README.md`.
+
+Since the refactoring (after the tag `strict-port-baseline`):
+
+* Errors have types. Codes are the same, but the texts of exceptions that are no EDIABAS error differ. The
+  tests compare the kind of the error (`KINDS` in `compare.py`), not its text.
+* A damaged job that a program inherits from its base file is reported as such. The original says that the file does
+  not exist.
+* A program is read again after an attempt that failed. The original keeps the half-read file.
+* Times are not negative: the parameters of a program are signed numbers in the original, here a negative time counts as 0,
+  also in the trace. Very long times do not overflow. Settings are limited to the range of their type.
+* The directory with simulation files is looked for when an instance is opened, not again before each job.
+* An EDIC program that sets the parameters of concept 0x010C and then uses the ISO-TP command with them does not get
+  `EDIABAS_IFH_0010` because of the length of its tester present telegram.
 
 Serial interfaces:
 
@@ -122,7 +135,7 @@ The original runs on .NET 10. This table is the state before the serial interfac
 | `clock_test.py` | `date`, `time`, `ticks` | 0 |
 
 After the serial interfaces were added, the sources were formatted with `rustfmt`, the `clippy` findings fixed and the
-typed layer `ediabas::api` added. Everything was repeated with that state:
+typed layer `ediabas::api` (replaced since then) added. Everything was repeated with that state:
 
 | Test | Amount | Differences |
 |---|---|---|
@@ -152,7 +165,14 @@ The table is the state before TLS, service 29 and the allocation of an ICOM were
 
 The kernel has not changed since the proofs were run.
 
-The typed layer is not part of the original; `cargo test` checks it with a small SGBD (`tools/make_fixture.py`).
+### After the refactoring
+
+Global state was removed, programs, settings, parameters and errors got types, and the communication thread became the
+owner of the line. After each of these steps everything was compared again. The last state:
+
+@@TABLE@@
+
+The programming interface is not part of the original; `cargo test` checks it with a small SGBD (`tools/make_fixture.py`).
 
 164 of 184 opcodes complete in the traced runs. `generr` always raises. `date`, `time`, `ticks` have their own test. The
 other 16 (`jtsr ret tosp xdownl xstoptr xsendr xrecv xinfo xparraw pcall xopen xclose xcloseex xswitch xsendex
@@ -186,6 +206,9 @@ What the comparison leaves out:
 * Texts of system exceptions, and two trace lines whose position depends on a race ("ELM rec timeout", "Connection refused").
 * Cases in which the order of trace lines of two threads differs are counted, not reported as differences.
 * A case with different output is run up to four times. It passes if any run of one side equals any run of the other.
+* If it still differs, it is repeated with pauses between the jobs. Such cases are counted. .NET needs longer from the end
+  of a job to the start of the next one, so that a telegram of the idle time or of the frequent mode may or may not fit
+  in between. The state before the refactoring shows the same differences.
 
 Not every batch was free of differences. Those that remained in earlier ones were traced to the timing or to faults of
 the scripts: Rust is a few milliseconds faster per telegram, so a pause, the end of the program or the reading of a
@@ -223,7 +246,7 @@ what the ECU records about it.
 It also found an error in the part that was ported before: with `EnetRemoteHost=auto`, the connection of an ICOM that also offers K-line or
 D-CAN was not the one the original takes. That is corrected.
 
-Tested without the original: `Builder::certificate_source` against the scripted ECU, and the detection of ESP-Link in a network
+Tested without the original: `Enet::certificate_source` against the scripted ECU, and the detection of ESP-Link in a network
 namespace with an interface that was made to look wireless.
 
 ## 6. Repeat it

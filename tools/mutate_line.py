@@ -22,7 +22,7 @@ import adapter_test
 import mutate
 import serial_test
 
-FILES = [f"crates/ediabas/src/iface/{f}.rs" for f in ("comm", "adapter", "elm", "line", "obd")]
+FILES = [f"crates/ediabas/src/iface/{f}.rs" for f in ("comm", "adapter", "elm", "line", "obd", "params", "vehicle", "worker")]
 
 
 FAST = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1", CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16", CARGO_PROFILE_RELEASE_INCREMENTAL="true")

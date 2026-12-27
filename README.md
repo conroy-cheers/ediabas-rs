@@ -1,7 +1,8 @@
 # ediabas-rs
 
 Rust port of the core of [EdiabasLib](https://github.com/uholeschak/ediabaslib) (commit `875a7b89`), without C or .NET
-code. The code here has no `unsafe`; the libraries for serial ports and network adapters call the operating system
+code. It gives the same results and sends the same telegrams, but has its own programming interface. The last state
+that also follows the structure of the original has the tag `strict-port-baseline`. The code here has no `unsafe`; the libraries for serial ports and network adapters call the operating system
 with it. License: GPLv3 like the original, see `NOTICE.md`.
 
 ## What is ported
@@ -32,24 +33,30 @@ target/release/ediabastest --cfg="Simulation=1;SimulationPath=/path/to/sim" -s /
 ```
 
 ```rust
-use ediabas::{Ediabas, Interface, Port};
+use ediabas::{Environment, Obd, Port, Settings};
 
-let mut ed = Ediabas::builder()
-    .ecu_path("/path/to/ecu")
-    .interface(Interface::Obd(Port::Serial("/dev/ttyUSB0".into())))
-    .build()?;
-ed.resolve_sgbd_file("d_motor")?;
+let settings = Settings {
+    ecu_path: Some("/path/to/ecu".into()),
+    ..Default::default()
+};
+let env = Environment::new();
+let mut ed = env.open(settings, Obd::new(Port::Serial("/dev/ttyUSB0".into())))?;
+let mut ecu = ed.load("d_motor")?;
 
-let results = ed.job("STATUS_LESEN").arg("abc").arg(12).run()?;
+let results = ecu.job("STATUS_LESEN").arg("abc").arg(12).run()?;
 let status: &str = results.get("JOB_STATUS")?;
 for set in results.sets() {
     let value: f64 = set.get("STAT_WERT")?;
 }
 ```
 
-This typed layer (`ediabas::api`) only calls the functions of `Ediabas`, which follow the original
-(`set_config`, `set_arg_string`, `execute_job`, `result_sets` ...). `.simulation("/path/to/sim")` replaces the
-vehicle by simulation files, `.config("IfhTrace", "3")` passes any other setting of the original.
+* `Environment` is what several instances share: the shared memory of the programs and connections that are kept
+  open. There is no global state; different environments know nothing of each other.
+* `Ediabas` owns its interface and can be moved to another thread. `Ecu` is a loaded program and borrows it.
+* `Results` are independent of both.
+* `Settings` are typed. Setting `simulation` replaces the vehicle by simulation files. `Settings::parse("IfhTrace=3;...")`
+  and `Settings::set` take the names of the original, which programs use as well.
+* `Error` tells what is wrong: an EDIABAS error with its code (`ErrorCode`), a damaged program, a file, a setting.
 
 ### Interfaces
 
@@ -66,7 +73,7 @@ original does not do that either.
 
 The original assumes that whatever is behind a serial port measures the baud rate of a 5 baud initialization and
 handles KWP1281 blocks by itself. Plain K-line cables do neither, so those protocols fail with them in both
-programs. A program that uses the library can turn the assumption off with `Builder::line_features`;
+programs. A program that uses the library can turn the assumption off with `Obd::features`;
 `ediabastest` has no switch for it.
 
 FTDI cables work through the serial port driver of the operating system. Its latency timer (16 ms by default)
@@ -90,7 +97,7 @@ The key of this computer is created on first use, as `<computer name>.p12` with 
 `<computer name>_public.pem`. Both programs can read the files of the other one. **The password of the `.p12` file is
 a constant of the original and therefore public**, so protect the file itself. The vehicle only accepts certificates that the
 manufacturer has issued for this key; this program cannot create them. A program that uses the library can
-supply them while the connection is made, with `Builder::certificate_source`.
+supply them while the connection is made, with `Enet::certificate_source`.
 
 The TLS connection uses `rustls` with the cryptography of the [RustCrypto](https://github.com/RustCrypto) project, because
 that needs no C code. The library that joins the two, `rustls-rustcrypto`, is a **pre-release, and its authors advise to use it

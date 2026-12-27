@@ -16,7 +16,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = ["crates/ediabas-kernel/src/lib.rs"] + ["crates/ediabas/src/" + f for f in ("ops.rs", "vm.rs", "format.rs", "prg.rs", "simfile.rs", "ini.rs", "ediabas.rs", "iface/obd.rs", "iface/mod.rs")]
+FILES = ["crates/ediabas-kernel/src/lib.rs"] + ["crates/ediabas/src/" + f for f in ("ops.rs", "vm.rs", "format.rs", "program.rs", "traps.rs", "config.rs", "simfile.rs", "ini.rs", "ediabas.rs", "iface/obd.rs", "iface/params.rs", "iface/mod.rs")]
 RULES = [
     (r" < ", " <= "), (r" <= ", " < "), (r" > ", " >= "), (r" >= ", " > "), (r" == ", " != "), (r" != ", " == "),
     (r" \+ ", " - "), (r" - ", " + "), (r" && ", " || "), (r" \|\| ", " && "), (r"\btrue\b", "false"), (r"\bfalse\b", "true"),
