@@ -1,5 +1,6 @@
 //! Wire level of the Ethernet interface: receiver for HSFZ and DoIP telegrams and vehicle detection.
 
+use super::tls::{self, TlsStream};
 use crate::dotnet::{eq_ignore_case, is_white, starts_with_ignore_case};
 use crate::format::string_to_value;
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +32,8 @@ pub(super) struct Conn {
     pub control: i32,
     pub doip: i32,
     pub ssl: i32,
+    /// Vehicle identification number, if it was told
+    pub vin: String,
 }
 
 impl Conn {
@@ -42,6 +45,14 @@ impl Conn {
             control: -1,
             doip: -1,
             ssl: -1,
+            vin: String::new(),
+        }
+    }
+    fn with_vin(self, vin: &[u8]) -> Self {
+        let vin = vin.iter().map(|&c| if c < 0x80 { c as char } else { '?' });
+        Conn {
+            vin: vin.collect(),
+            ..self
         }
     }
     pub fn is_rplus(&self) -> bool {
@@ -153,18 +164,57 @@ impl Shared {
     }
 }
 
+/// The diagnostic stream, plain or secured
+pub(super) enum Wire {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+}
+
+impl Wire {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Wire::Tcp(s) => Wire::Tcp(s.try_clone()?),
+            Wire::Tls(s) => Wire::Tls(s.try_clone()),
+        })
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Tcp(s) => s.read(buf),
+            Wire::Tls(s) => s.read(buf),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Wire::Tcp(s) => s.write_all(data),
+            Wire::Tls(s) => s.write_all(data),
+        }
+    }
+
+    /// Closes the connection and returns messages about that.
+    fn shutdown(&self) -> &'static [&'static str] {
+        match self {
+            Wire::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Wire::Tls(s) => {
+                if s.shutdown() {
+                    return &tls::CLOSED;
+                }
+            }
+        }
+        &[]
+    }
+}
+
 /// Diagnostic connection with its receiver thread.
 pub(super) struct Diag {
-    stream: TcpStream,
+    stream: Wire,
 }
 
 impl Diag {
-    pub fn start(
-        stream: TcpStream,
-        rx: Arc<Shared>,
-        doip: bool,
-        tester: u32,
-    ) -> std::io::Result<Self> {
+    pub fn start(stream: Wire, rx: Arc<Shared>, doip: bool, tester: u32) -> std::io::Result<Self> {
         let reader = Receiver {
             stream: stream.try_clone()?,
             rx,
@@ -179,6 +229,11 @@ impl Diag {
         Ok(Diag { stream })
     }
 
+    /// Closes the connection and returns messages about that.
+    pub fn close(self) -> &'static [&'static str] {
+        self.stream.shutdown()
+    }
+
     /// `WriteNetworkStream`: at most 1400 bytes per packet
     pub fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         data.chunks(1400).try_for_each(|c| self.stream.write_all(c))
@@ -187,12 +242,12 @@ impl Diag {
 
 impl Drop for Diag {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.stream.shutdown();
     }
 }
 
 struct Receiver {
-    stream: TcpStream,
+    stream: Wire,
     rx: Arc<Shared>,
     doip: bool,
     tester: u32,
@@ -253,9 +308,12 @@ impl Receiver {
 
     /// `ClearNetworkStream`
     fn skip_pending(&mut self) {
-        let _ = self.stream.set_nonblocking(true);
-        while matches!(self.stream.read(&mut self.buf), Ok(n) if n > 0) {}
-        let _ = self.stream.set_nonblocking(false);
+        // the original does not do this for secured connections
+        if let Wire::Tcp(s) = &mut self.stream {
+            let _ = s.set_nonblocking(true);
+            while matches!(s.read(&mut self.buf), Ok(n) if n > 0) {}
+            let _ = s.set_nonblocking(false);
+        }
     }
 
     fn enqueue(&self) {
@@ -293,11 +351,12 @@ impl Receiver {
     /// Closes the connection after a protocol error; the next transmission connects again.
     fn abort(&self, info: &'static str) -> bool {
         self.log(info);
+        let messages = self.stream.shutdown();
         self.rx.update(|s| {
             s.log.push((None, "Disconnect"));
+            s.log.extend(messages.iter().map(|m| (None, *m)));
             s.lost = true;
         });
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
         false
     }
 
@@ -390,9 +449,7 @@ impl Detect<'_> {
                 let mut found = self.parse(&buf[..n], from);
                 found.retain(|c| self.wanted(c));
                 if !found.is_empty() {
-                    found.sort_by_key(|c| {
-                        (u32::from(c.ip), c.kind, c.diag, c.control, c.doip, c.ssl)
-                    });
+                    // the original only wants one vehicle and takes the first one
                     return Some(found);
                 }
             }
@@ -498,7 +555,9 @@ impl Detect<'_> {
         if from.port() == self.ident_port {
             let ok = b.len() >= 44 && b[6..].starts_with(b"DIAGADR10");
             return ok
-                .then(|| Conn::new(ConnType::DirectHsfz, ip))
+                .then(|| {
+                    Conn::new(ConnType::DirectHsfz, ip).with_vin(b.get(39..56).unwrap_or_default())
+                })
                 .into_iter()
                 .collect();
         }
@@ -512,7 +571,7 @@ impl Detect<'_> {
                     payload >= MIN && (gateway == self.gateway || self.gateway == 0xFFFF)
                 };
             return ok
-                .then(|| Conn::new(ConnType::DirectDoIp, ip))
+                .then(|| Conn::new(ConnType::DirectDoIp, ip).with_vin(&b[8..25]))
                 .into_iter()
                 .collect();
         }
@@ -528,9 +587,10 @@ impl Detect<'_> {
     fn icom(&self, items: &HashMap<String, String>, from: Ipv4Addr) -> Vec<Conn> {
         let get = |k: &str| items.get(k).map(|s| s.trim_matches(is_white)).unwrap_or("");
         let ip = get("IPADDRESS").parse().unwrap_or(from);
+        let vin = items.get("VIN").map_or("", |v| v).as_bytes();
         let kind = get("DEVTYPE");
         if starts_with_ignore_case(kind, "ENET") {
-            return vec![Conn::new(ConnType::Enet, ip)];
+            return vec![Conn::new(ConnType::Enet, ip).with_vin(vin)];
         }
         if !starts_with_ignore_case(kind, "ICOM") {
             return Vec::new();
@@ -554,7 +614,7 @@ impl Detect<'_> {
             return Vec::new();
         }
         let doip = eq_ignore_case(get("DOIP"), "Yes");
-        let icom = Conn::new(ConnType::Icom, ip);
+        let icom = Conn::new(ConnType::Icom, ip).with_vin(vin);
         let mut list = Vec::new();
         if has("3") && gateway >= 0 {
             list.push(if doip {

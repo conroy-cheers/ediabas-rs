@@ -2,6 +2,7 @@
 
 use ediabas::api::{Builder, ResultError};
 use ediabas::iface::obd::LineFeatures;
+use ediabas::iface::s29::CertificateSource;
 use ediabas::{Ediabas, ErrorCode, Interface, Port, Result, ResultType};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
@@ -118,13 +119,15 @@ fn translates_settings() -> Result<()> {
         text("BLUETOOTH:/dev/rfcomm0")
     );
     assert_eq!(
-        port(Port::DeepObdWifi("10.0.0.1:23".into()))?,
+        port(Port::DeepObdWifi(text("10.0.0.1:23")))?,
         text("DEEPOBDWIFI:10.0.0.1:23")
     );
     assert_eq!(
-        port(Port::Elm327Wifi("10.0.0.1".into()))?,
+        port(Port::Elm327Wifi(text("10.0.0.1")))?,
         text("ELM327WIFI:10.0.0.1")
     );
+    assert_eq!(port(Port::DeepObdWifi(None))?, text("DEEPOBDWIFI"));
+    assert_eq!(port(Port::Elm327Wifi(None))?, text("ELM327WIFI"));
     let name = |i| -> Result<Option<String>> {
         let ed = builder().interface(i).config("RetryComm", "0").build()?;
         assert_eq!(ed.config("RetryComm"), Some("0"));
@@ -137,6 +140,10 @@ fn translates_settings() -> Result<()> {
     let enet = Interface::Enet(text("10.0.0.2"));
     let ed = builder().interface(enet.clone()).build()?;
     assert_eq!(ed.config("EnetRemoteHost"), Some("10.0.0.2"));
+    let wrong = builder()
+        .certificate_source(CertificateSource::new(|_| None))
+        .build();
+    assert!(wrong.is_err());
     let wrong = builder()
         .interface(enet)
         .line_features(LineFeatures::default());

@@ -24,6 +24,9 @@ impl ErrorCode {
     pub const fn run(n: u32) -> Self {
         ErrorCode(250 + n)
     }
+    pub const fn sec(n: u32) -> Self {
+        ErrorCode(350 + n)
+    }
 
     fn entry(self) -> Option<&'static (u32, &'static str, &'static str)> {
         ERROR_NAMES

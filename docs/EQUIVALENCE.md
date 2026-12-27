@@ -10,7 +10,7 @@ library (number formatting, cp1252, `Math.Pow`), threads, sockets and the clock.
 |---|---|---|
 | Integer arithmetic, flags, jumps, register file | proof from the compiled C# (section 4) | all inputs |
 | Interpreter, files, formats, simulation, trace | differential fuzzing against the original | tested inputs |
-| ENET transport | both sides against the same scripted ECU | tested scenarios |
+| ENET transport, TLS, S29, ICOM | both sides against the same scripted ECU | tested scenarios |
 | Serial port, adapters, ELM327 | both sides against the same scripted ECU or adapter | tested scenarios |
 
 The next step would be a formal specification of the BEST/1 machine (small-step semantics) and a proof that the
@@ -62,6 +62,26 @@ Serial interfaces:
   visible effect.
 * A parameter that is changed while the communication thread works reaches it at its next action.
 * The order in which baud rate and parity are set while a port is opened differs; the final settings are equal.
+
+TLS, service 29, ICOM and adapters without an address:
+
+* The original drops a TLS connection that has been idle for 5 seconds, because the time limit of the handshake stays
+  active (`SslBC=1`, the default). It connects again with the next telegram, but without the authentication. Here
+  the connection stays open.
+* `rustls` replaces both TLS libraries of the original. It knows TLS 1.3 and 1.2, but only ECDHE with AES-GCM or
+  ChaCha20: no CBC, DHE or RSA key exchange, and no P-521 certificate with TLS 1.2. It also accepts ECDSA certificates with TLS 1.2,
+  which Bouncy Castle does not. `SslBC` only selects how errors are reported.
+* The trace has no line `tls-unique`, which `rustls` does not tell. Details of TLS errors have other texts.
+* With `SslBC=0` the trusted certificates of the operating system are not accepted, only those of `SslSecurityPath`.
+* A certificate that limits the names of others (`nameConstraints`) is rejected, as the limits are not evaluated.
+* Trusted certificates may also be DER files.
+* If the challenge of the vehicle is longer than the telegram, the original adds bytes of older telegrams.
+  Here the authentication fails.
+* The key file is written with newer algorithms (AES-256 instead of 3DES and RC2), and only its owner can read it.
+* An answer file whose identification number contains `/`, `\` or `:` is rejected.
+* .NET names the program twice in the second request to an ICOM, and three times in the third. Here it is always once.
+* The original asks for the address of the DHCP server to detect ESP-Link. Here it is enough that a wireless interface has an
+  address in 192.168.4.0/24. Only on Linux it is checked that the interface is wireless.
 
 ## 4. The proofs
 
@@ -117,6 +137,21 @@ typed layer `ediabas::api` added. Everything was repeated with that state:
 | `clock_test.py` | `date`, `time`, `ticks` | 0 |
 | `cargo kani`, `proofs/mutants.py` | 24 proofs, 12 mutants | all hold, all rejected |
 
+The table is the state before TLS, service 29 and the allocation of an ICOM were added. Repeated since then:
+
+| Test | Amount | Differences |
+|---|---|---|
+| `fuzz_vm.py` with trace, seeds 9800 (200) and 9900 (100) | 900 cases, 1,973,828 trace lines | 0 |
+| `compare.py` | the same 1,700 and 16 cases | 0 |
+| `fuzz_sim.py` seed 81, `fuzz_num.py` seed 181 | 35,000 questions, 100,000 conversions | 0 |
+| `compare_cli.py`, seed 61 | 60 command lines | 1, as above |
+| `enet_test.py`, seeds 71 and 72 | 90 conversations, 232 telegrams | 0 |
+| `adapter_test.py`, seed 121 | 250 conversations, 4,167 telegrams | 1: second line of the text of a .NET exception, which the script now ignores |
+| `serial_test.py`, seed 122 | 250 conversations, 2,031 telegrams | 1: time at which a frequent result is read; equal when repeated |
+| `clock_test.py` | `date`, `time`, `ticks` | 0 |
+
+The kernel has not changed since the proofs were run.
+
 The typed layer is not part of the original; `cargo test` checks it with a small SGBD (`tools/make_fixture.py`).
 
 164 of 184 opcodes complete in the traced runs. `generr` always raises. `date`, `time`, `ticks` have their own test. The
@@ -166,9 +201,34 @@ Thinly covered: 5 baud KWP2000 through an adapter (3 conversations with an answe
 header of the ELM327 for other tester addresses, errors of the ELM327 while it is being set up, and connections that break. `serial_coverage.py` lists the trace messages that
 never appeared.
 
+### TLS, service 29 and ICOM
+
+`secure_test.py` extends the scripted ECU by a TLS port, the control unit side of service 29 and the web service of an
+ICOM. It makes its own certificates with `openssl` for each run: valid, expired, from an unknown issuer, with a
+missing part of the chain. The ECU checks the signature of each proof. Compared are the results, the telegrams, the
+requests to the ICOM, the trace and the files that were written. Each side also reads the key files of the other.
+
+| `secure_test.py` | With TLS | Proof accepted | Requests to the ICOM | Differences |
+|---|---|---|---|---|
+| seed 61, 100 cases | 34 | 11 | 34 | 0 |
+| seed 62, 100 cases | 34 | 10 | 37 | 0 |
+
+Most cases with TLS test errors, so only 21 of them get as far as an accepted proof. Batches before these had differences. They were
+corrected, or are listed in section 3; the script does not generate those of section 3 any more.
+
+What this comparison leaves out: `tls-unique`, texts behind the name of a TLS error, the random part of the proof (only
+whether it is valid), and with `SslBC=0` the messages of .NET about the handshake and
+what the ECU records about it.
+
+It also found an error in the part that was ported before: with `EnetRemoteHost=auto`, the connection of an ICOM that also offers K-line or
+D-CAN was not the one the original takes. That is corrected.
+
+Tested without the original: `Builder::certificate_source` against the scripted ECU, and the detection of ESP-Link in a network
+namespace with an interface that was made to look wireless.
+
 ## 6. Repeat it
 
-Needs the .NET 10 SDK, Python 3, a clone of the original in `$UP`, and for the proofs Kani and Z3.
+Needs the .NET 10 SDK, Python 3, a clone of the original in `$UP`, `openssl` for `secure_test.py`, and for the proofs Kani and Z3.
 
 ```
 cargo build --release
@@ -178,6 +238,7 @@ python3 tools/fuzz_vm.py 1 300 /tmp/w1 /tmp/host/OracleHost.dll target/release/e
 python3 tools/fuzz_sim.py 1 3000 /tmp/w2 /tmp/host/OracleHost.dll target/release/ediabas-host
 python3 tools/fuzz_num.py 1 300000 /tmp/host/OracleHost.dll target/release/ediabas-host
 python3 tools/enet_test.py 1 50 /tmp/w3 /tmp/host/OracleHost.dll target/release/ediabas-host
+python3 tools/secure_test.py 61 100 /tmp/w9 /tmp/host/OracleHost.dll target/release/ediabas-host
 python3 tools/serial_test.py 102 250 /tmp/w6 /tmp/host/OracleHost.dll target/release/ediabas-host
 python3 tools/adapter_test.py 101 250 /tmp/w7 /tmp/host/OracleHost.dll target/release/ediabas-host
 python3 tools/serial_coverage.py /tmp/w6 /tmp/w7

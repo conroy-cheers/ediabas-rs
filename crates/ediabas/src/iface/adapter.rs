@@ -10,7 +10,8 @@ use super::line::{
 use crate::ctx::Log;
 use crate::dotnet::{format_custom, is_white, pad, starts_with_ignore_case, to_i32_dec};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,8 @@ const KWP1281_TIMEOUT: u8 = 60;
 const ESCAPE_XOR: u8 = 0x55;
 const DEFAULT_IP: &str = "192.168.0.10";
 const DEFAULT_PORT: i32 = 35000;
+const ESP_LINK_IP: &str = "192.168.4.1";
+const ESP_LINK_PORT: i32 = 23;
 
 const F1_PARITY_EVEN: u8 = 0x01;
 const F1_USE_LLINE: u8 = 0x08;
@@ -127,6 +130,31 @@ impl NetStream {
     }
 }
 
+/// Is this computer in the network of an adapter with ESP-Link, which is a wireless access point?
+/// The original looks for the address of the DHCP server.  That is not available everywhere, but the
+/// server gives out addresses of its own network.
+fn in_esp_link_network() -> bool {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .iter()
+        .any(|i| {
+            matches!(&i.addr, if_addrs::IfAddr::V4(a) if is_esp_link_client(a.ip))
+                && is_wireless(&i.name)
+        })
+}
+
+fn is_esp_link_client(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [192, 168, 4, n] if n > 1)
+}
+
+/// Only Linux tells it in a simple way.
+fn is_wireless(interface: &str) -> bool {
+    // additional addresses have names like `wlan0:1`
+    let name = interface.split(':').next().unwrap_or_default();
+    let info = Path::new("/sys/class/net").join(name);
+    !cfg!(target_os = "linux") || info.join("wireless").exists() || info.join("phy80211").exists()
+}
+
 /// `EdCustomWiFiInterface`
 #[derive(Default)]
 pub(crate) struct Wifi(Option<NetStream>);
@@ -140,6 +168,7 @@ impl Io for Wifi {
 
     fn open(&mut self, port: &str, log: &Log) -> io::Result<Option<bool>> {
         let (mut ip, mut tcp_port, mut raw) = (DEFAULT_IP, DEFAULT_PORT, false);
+        let mut specified = false;
         if let Some(mut f) = port_fields(port, Self::PORT_ID) {
             if f.last() == Some(&"RAW") {
                 log.text("Connecting: Raw mode enabled");
@@ -147,10 +176,11 @@ impl Io for Wifi {
                 f.pop();
             }
             if let Some(a) = f.first() {
+                specified = true;
                 ip = a.trim_matches(is_white);
-                if ip == "192.168.4.1" {
+                if ip == ESP_LINK_IP {
                     log.text("Using ESP-Link port");
-                    tcp_port = 23;
+                    tcp_port = ESP_LINK_PORT;
                 }
             }
             if let Some(p) = f.get(1) {
@@ -162,6 +192,10 @@ impl Io for Wifi {
                     }
                 }
             }
+        }
+        if !specified && in_esp_link_network() {
+            log.text("ESP-Link detected");
+            (ip, tcp_port) = (ESP_LINK_IP, ESP_LINK_PORT);
         }
         log.ifh(|| format!("Connecting to: '{ip}':{tcp_port}"));
         self.0 = Some(NetStream::connect(ip, tcp_port)?);
@@ -1193,5 +1227,17 @@ impl<T: Io> Adapter for CustomAdapter<T> {
 
     fn control(&self) -> Arc<Control> {
         self.control.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esp_link() {
+        assert!(is_esp_link_client(Ipv4Addr::new(192, 168, 4, 2)));
+        assert!(!is_esp_link_client(Ipv4Addr::new(192, 168, 4, 1)));
+        assert!(!is_esp_link_client(Ipv4Addr::new(192, 168, 5, 2)));
     }
 }

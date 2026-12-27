@@ -646,8 +646,8 @@ def run_one(case, i, seed, work, prg, who, cmd):
             os.close(f)
     res = [compare.normalise(l) for l in out.decode("utf-8", "replace").splitlines()] + ([f"exit {p.returncode} {err[:20] + err[-300:]}"] if p.returncode else [])
     t = [re.sub(r"/dev/pts/\d+|delay: \d+|time: \d+ms|Stream failure.*|Connect failure.*|stream failure.*", "", l, flags=re.I) for l in st.trace(d + "/ifh.trc")]
-    # the text of an exception, and a message of the ELM thread that races with the timeout of the job
-    t = [l for l in t if l not in ("Connection refused", "ELM rec timeout")]
+    # the second line of the text of an exception, and a message of the ELM thread that races with the timeout of the job
+    t = [l for l in t if l not in ("Connection refused", "Broken pipe", "Connection reset by peer", "ELM rec timeout")]
     wire = list(a.log)
     if script["sticky"]:  # the number of telegrams of the frequent mode depends on the timing
         wire = [x for k, x in enumerate(wire) if x not in wire[max(0, k - 4) : k]]

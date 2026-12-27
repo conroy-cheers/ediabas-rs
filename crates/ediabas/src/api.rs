@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::format::{ResultData, ResultType, Value};
 use crate::iface::enet::EnetInterface;
 use crate::iface::obd::{Kind, LineFeatures, ObdInterface};
+use crate::iface::s29::CertificateSource;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -36,10 +37,17 @@ pub enum Port {
     Serial(String),
     /// Adapter with the replacement firmware at a Bluetooth serial port, for example `/dev/rfcomm0`
     Bluetooth(String),
-    /// Adapter with the replacement firmware in the network: `<ip>` or `<ip>:<port>`
-    DeepObdWifi(String),
-    /// ELM327 compatible adapter in the network: `<ip>` or `<ip>:<port>`
-    Elm327Wifi(String),
+    /// Adapter with the replacement firmware in the network: `<ip>` or `<ip>:<port>`.  `None` stands
+    /// for an adapter this computer has a direct wireless connection to: `192.168.4.1` in the
+    /// network of an ESP-Link module, `192.168.0.10` otherwise.
+    DeepObdWifi(Option<String>),
+    /// ELM327 compatible adapter in the network: `<ip>` or `<ip>:<port>`.  `None` stands for the
+    /// address `192.168.0.10`, which these adapters usually have.
+    Elm327Wifi(Option<String>),
+}
+
+fn with_address(kind: &str, address: Option<&str>) -> String {
+    address.map_or(kind.into(), |a| format!("{kind}:{a}"))
 }
 
 impl Port {
@@ -48,8 +56,8 @@ impl Port {
             Port::Configured => None,
             Port::Serial(p) => Some(p.clone()),
             Port::Bluetooth(p) => Some(format!("BLUETOOTH:{p}")),
-            Port::DeepObdWifi(a) => Some(format!("DEEPOBDWIFI:{a}")),
-            Port::Elm327Wifi(a) => Some(format!("ELM327WIFI:{a}")),
+            Port::DeepObdWifi(a) => Some(with_address("DEEPOBDWIFI", a.as_deref())),
+            Port::Elm327Wifi(a) => Some(with_address("ELM327WIFI", a.as_deref())),
         }
     }
 }
@@ -84,6 +92,7 @@ pub struct Builder {
     settings: Vec<(String, String)>,
     interface: Interface,
     line_features: Option<LineFeatures>,
+    certificate_source: Option<CertificateSource>,
 }
 
 fn path_text(path: &Path) -> Result<&str> {
@@ -130,6 +139,13 @@ impl Builder {
         self
     }
 
+    /// Issues the certificates for the authentication by service 29 while a connection is made, if
+    /// the setting `selectCertificate` is empty.  Only for [`Interface::Enet`].
+    pub fn certificate_source(mut self, source: CertificateSource) -> Self {
+        self.certificate_source = Some(source);
+        self
+    }
+
     pub fn build(self) -> Result<Ediabas> {
         let config = match &self.config_file {
             Some(f) => Some(format!("@{}", path_text(f)?)),
@@ -157,10 +173,15 @@ impl Builder {
                 if let Some(h) = host {
                     ed.set_config("EnetRemoteHost", Some(&h))?;
                 }
-                ed.set_interface(Box::new(EnetInterface::new()))?;
+                let mut interface = EnetInterface::new();
+                interface.set_certificate_source(self.certificate_source);
+                ed.set_interface(Box::new(interface))?;
                 return Ok(ed);
             }
         };
+        if self.certificate_source.is_some() {
+            return Err(Error::msg("Certificates need an Ethernet interface"));
+        }
         if let Some(p) = port.setting() {
             ed.set_config("ObdComPort", Some(&p))?;
         }

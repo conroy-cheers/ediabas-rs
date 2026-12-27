@@ -5,8 +5,12 @@ mod comm;
 mod elm;
 pub mod enet;
 mod hsfz;
+mod icom;
 mod line;
 pub mod obd;
+mod pki;
+pub mod s29;
+mod tls;
 
 use crate::ctx::{Ctx, LogLevel};
 use crate::dotnet::{eq_ignore_case, is_white, lower};

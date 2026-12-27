@@ -186,9 +186,11 @@ class Ecu:
                     with self.lock:
                         self.alive.append(tel.hex())
                     continue
-                self.note("rec " + tel.hex())
+                self.note(self.describe(tel, doip))
                 if doip and tel[2:4] == b"\0\5":
                     self.routing(c, tel)
+                    continue
+                if self.special(c, tel, doip):
                     continue
                 steps = self.s["steps"][self.count % len(self.s["steps"])]
                 self.count += 1
@@ -198,6 +200,13 @@ class Ecu:
             pass
         self.note("closed")
         c.close()
+
+    # hooks for `secure_test.py`
+    def describe(self, tel, doip):
+        return "rec " + tel.hex()
+
+    def special(self, c, tel, doip):
+        return False
 
     def routing(self, c, tel):
         kind = self.s["routing"]

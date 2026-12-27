@@ -7,7 +7,7 @@ This is a derived work (a translation to Rust) of
   Ported from commit `875a7b89eff4b6d3eef2e3259e268728cbfc3458`.
 
 The serial port library `serialport` (https://github.com/serialport/serialport-rs) is used as an unmodified dependency
-under the Mozilla Public License 2.0.
+under the Mozilla Public License 2.0. All other dependencies have permissive licenses (MIT, Apache 2.0, BSD, ISC, Unicode).
 
 The Base 32 code in `crates/ediabas/src/names.rs` follows `EdBase32.cs`, which has its own license:
 

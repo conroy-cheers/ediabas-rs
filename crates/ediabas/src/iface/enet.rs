@@ -1,16 +1,18 @@
 //! `EdInterfaceEnet`/`EdInterfaceRplus`: diagnostics over Ethernet.
 //!
-//! HSFZ and DoIP over plain TCP are implemented.  TLS, S29 authentication, ICOM allocation and the
-//! RPLUS protocol of the original are not; connecting with these settings fails.
+//! HSFZ and DoIP are implemented, the latter also over TLS and with the authentication by service 29.
+//! The RPLUS protocol of the original is not; connecting with it fails.
 
-use super::hsfz::{Conn, ConnType, Detect, Diag, Routing, Shared, DOIP_VERSION};
+use super::hsfz::{Conn, ConnType, Detect, Diag, Routing, Shared, Wire, DOIP_VERSION};
+use super::s29::{self, CertificateSource, Identity, Paths};
+use super::tls::{TlsError, TlsStream};
 use super::{
-    bmw_fast_len, checksum_sum, log_words, update_answer_len, EdInterface, Simulation, IFH,
-    NO_VOLTAGE,
+    bmw_fast_len, checksum_sum, icom, log_words, pki, update_answer_len, EdInterface, Simulation,
+    IFH, NO_VOLTAGE,
 };
 use crate::ctx::{Ctx, LogLevel};
 use crate::dotnet::{eq_ignore_case, is_white, starts_with_ignore_case};
-use crate::error::{ErrorCode, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::format::string_to_value;
 use crate::ini::IniFile;
 use crate::simfile::SimAddr;
@@ -26,6 +28,10 @@ const CONTROL_PORT: i32 = 6811;
 const DOIP_PORT: i32 = 13400;
 const SSL_PORT: i32 = 3496;
 const ENET_ACK_TIMEOUT: i32 = 5000;
+const ICOM_TIMEOUT: Duration = Duration::from_millis(2000);
+/// `DoIpGwAddrDefault`
+const GATEWAY: u8 = 0x10;
+const SEC: fn(u32) -> ErrorCode = ErrorCode::sec;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -53,6 +59,10 @@ struct Settings {
     add_timeout: i32,
     add_timeout_icom: i32,
     icom_allocate: bool,
+    icom_keep: bool,
+    /// `SslBC`: selects one of two TLS implementations of the original, which differ in the errors
+    bouncy_castle: bool,
+    paths: Paths,
 }
 
 #[derive(Default)]
@@ -80,6 +90,10 @@ pub struct EnetInterface {
     host: Option<Conn>,
     doip: bool,
     reconnect_required: bool,
+
+    certificate_source: Option<CertificateSource>,
+    machine_key: Option<pki::Key>,
+    identity: Option<Identity>,
 }
 
 impl EnetInterface {
@@ -107,6 +121,9 @@ impl EnetInterface {
                 add_timeout: 1000,
                 add_timeout_icom: 2000,
                 icom_allocate: false,
+                icom_keep: false,
+                bouncy_castle: true,
+                paths: Paths::default(),
             },
             par: None,
             answer_len: [0; 2],
@@ -120,7 +137,16 @@ impl EnetInterface {
             host: None,
             doip: false,
             reconnect_required: false,
+            certificate_source: None,
+            machine_key: None,
+            identity: None,
         }
+    }
+
+    /// Issues the certificates for the authentication of DoIP connections over TLS.  It is asked if
+    /// the setting `selectCertificate` is empty.
+    pub fn set_certificate_source(&mut self, source: Option<CertificateSource>) {
+        self.certificate_source = source;
     }
 
     pub fn new_rplus() -> Self {
@@ -208,7 +234,7 @@ impl EnetInterface {
             diag_filter: differs(self.set.diag_port, DIAG_PORT),
             doip_filter: differs(self.set.doip_port, DOIP_PORT),
             ssl_filter: differs(self.set.ssl_port, SSL_PORT),
-            icom_owner: self.set.icom_allocate.then_some("EXPERT"),
+            icom_owner: self.set.icom_allocate.then_some(icom::OWNER),
         };
         for (name, value) in [
             ("IP filter", d.filter.map(|v| v.to_string())),
@@ -277,10 +303,23 @@ impl EnetInterface {
         Ok(s)
     }
 
+    fn is_ssl(&self) -> bool {
+        eq_ignore_case(&self.set.network_protocol, "SSL")
+    }
+
     /// `InterfaceConnect(reconnect)`
-    fn connect_net(&mut self, ctx: &mut Ctx, reconnect: bool) -> bool {
+    fn connect_net(&mut self, ctx: &mut Ctx, reconnect: bool) -> Result<bool> {
+        let r = self.try_connect(ctx, reconnect);
+        if let Err(e) = &r {
+            self.log(ctx, || format!("InterfaceConnect exception: {e}"));
+            self.disconnect_net(ctx, reconnect);
+        }
+        r
+    }
+
+    fn try_connect(&mut self, ctx: &mut Ctx, reconnect: bool) -> Result<bool> {
         if self.online(ctx) {
-            return true;
+            return Ok(true);
         }
         let (host, rplus) = (self.set.remote_host.clone(), self.rplus.clone());
         let flag = if reconnect { "True" } else { "False" };
@@ -313,7 +352,7 @@ impl EnetInterface {
         }
         if rplus.is_some() {
             self.log(ctx, || "*** RPLUS is not supported".into());
-            return false;
+            return Ok(false);
         }
         if self.host.is_none() {
             self.host = if starts_with_ignore_case(&host, "auto") {
@@ -322,7 +361,7 @@ impl EnetInterface {
                     self.log(ctx, || format!("Received: Connection={c}"));
                     if c.is_rplus() {
                         self.log(ctx, || "*** RPLUS is not supported".into());
-                        return false;
+                        return Ok(false);
                     }
                     if c.is_doip() {
                         modes = vec![Mode::DoIp];
@@ -336,18 +375,19 @@ impl EnetInterface {
             };
         }
         let Some(host) = self.host.clone() else {
-            return false;
+            return Ok(false);
         };
         if modes.is_empty() {
             let p = self.set.vehicle_protocol.clone();
             self.log(ctx, || {
                 format!("No valid vehicle protocol specified: '{p}'")
             });
-            return false;
+            return Ok(false);
         }
         for mode in modes {
             self.doip = mode == Mode::DoIp;
             let mut target = host.clone();
+            let mut secure = None;
             if self.doip {
                 let ip = host.ip.to_string();
                 let Some(found) = self.detect(ctx, &ip, &[Mode::DoIp]).into_iter().next() else {
@@ -355,59 +395,323 @@ impl EnetInterface {
                     continue;
                 };
                 target = found;
-                if eq_ignore_case(&self.set.network_protocol, "SSL") {
-                    self.log(ctx, || "*** SSL connections are not supported".into());
-                    continue;
+                self.host = Some(target.clone());
+                if self.is_ssl() {
+                    match self.load_certificates(ctx, &target.vin)? {
+                        Trust::Roots(roots) => secure = Some(roots),
+                        Trust::Nothing => continue,
+                        Trust::NoIdentity => break,
+                    }
                 }
             }
             self.host = Some(target.clone());
-            let (own, std) = if self.doip {
-                (target.doip, self.set.doip_port)
-            } else {
-                (target.diag, self.set.diag_port)
+            let (own, std) = match (self.doip, &secure) {
+                (true, Some(_)) => (target.ssl, self.set.ssl_port),
+                (true, None) => (target.doip, self.set.doip_port),
+                _ => (target.diag, self.set.diag_port),
             };
             let port = if own >= 0 { own } else { std };
-            self.log(ctx, || format!("Connecting to: {}:{port}", target.ip));
-            let tester = if self.doip {
-                self.set.doip_tester
-            } else {
-                self.set.tester
-            };
-            // a new state, so that the receiver of the previous connection cannot disturb
-            self.rx = Arc::default();
-            let opened = self
-                .open_tcp(target.ip, port)
-                .and_then(|s| Diag::start(s, self.rx.clone(), self.doip, tester as u32));
-            match opened {
-                Ok(d) => self.diag = Some(d),
+            if !reconnect {
+                self.reserve_icom(ctx, &target, true);
+            }
+            match self.open(ctx, target.ip, port, secure.as_deref(), reconnect) {
+                Ok(true) => break,
+                Ok(false) => {}
                 Err(e) => {
                     self.log(ctx, || format!("InterfaceConnect exception: {e}"));
                     self.disconnect_net(ctx, reconnect);
-                    continue;
+                    return Err(e);
                 }
-            }
-            self.log(ctx, || format!("Connected to: {}:{port}", target.ip));
-            self.reconnect_required = false;
-            if self.doip {
-                if !self.activate_routing(ctx) {
-                    self.disconnect_net(ctx, reconnect);
-                    continue;
-                }
-                let s29 = eq_ignore_case(&self.set.authentication, "S29");
-                self.log(ctx, || {
-                    format!("Authenticate S29: {}", if s29 { "True" } else { "False" })
-                });
-                if s29 && !reconnect {
-                    self.log(ctx, || "*** S29 authentication is not supported".into());
-                    self.disconnect_net(ctx, reconnect);
-                    continue;
-                }
-            }
-            if self.is_connected() {
-                break;
             }
         }
-        self.is_connected()
+        Ok(self.is_connected())
+    }
+
+    /// Opens the diagnostic connection; `false` if the next protocol should be tried.
+    fn open(
+        &mut self,
+        ctx: &mut Ctx,
+        ip: Ipv4Addr,
+        port: i32,
+        secure: Option<&[pki::Cert]>,
+        reconnect: bool,
+    ) -> Result<bool> {
+        self.log(ctx, || format!("Connecting to: {ip}:{port}"));
+        let tester = if self.doip {
+            self.set.doip_tester
+        } else {
+            self.set.tester
+        };
+        // a new state, so that the receiver of the previous connection cannot disturb
+        self.rx = Arc::default();
+        let wire = match self.open_tcp(ip, port) {
+            Ok(s) => match secure {
+                Some(roots) => self.start_tls(ctx, s, ip, roots)?,
+                None => Ok(Wire::Tcp(s)),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        let opened = wire.and_then(|w| {
+            Diag::start(w, self.rx.clone(), self.doip, tester as u32).map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok(d) => self.diag = Some(d),
+            Err(e) => {
+                self.log(ctx, || format!("InterfaceConnect exception: {e}"));
+                self.disconnect_net(ctx, reconnect);
+                return Ok(false);
+            }
+        }
+        self.log(ctx, || format!("Connected to: {ip}:{port}"));
+        self.reconnect_required = false;
+        if self.doip {
+            if !self.activate_routing(ctx) {
+                self.disconnect_net(ctx, reconnect);
+                return Ok(false);
+            }
+            let s29 = eq_ignore_case(&self.set.authentication, "S29");
+            self.log(ctx, || {
+                format!("Authenticate S29: {}", if s29 { "True" } else { "False" })
+            });
+            if s29 && !reconnect && !self.authenticate(ctx)? {
+                let code = SEC(36);
+                self.log(ctx, || format!("*** DoIp authentication failed: {code}"));
+                ctx.set_error(code)?;
+                // like in the original, the connection stays open if the error is masked
+                return Ok(true);
+            }
+        }
+        Ok(self.is_connected())
+    }
+
+    // ---- secured connections -------------------------------------------------------------------
+
+    /// Loads the trusted certificates, the key of this computer, and the certificates for the
+    /// authentication.
+    fn load_certificates(&mut self, ctx: &mut Ctx, vin: &str) -> Result<Trust> {
+        self.log_receiver(ctx);
+        let mut messages = Vec::new();
+        let log = &mut |t| messages.push(t);
+        let paths = self.set.paths.clone();
+        self.machine_key = None;
+        self.identity = None;
+        let trust = 'load: {
+            let Some(roots) = s29::trusted_certs(&paths.trusted, log) else {
+                log(format!(
+                    "No trusted certificates found in path: '{}'",
+                    paths.trusted
+                ));
+                break 'load Trust::Nothing;
+            };
+            let Some(key) = s29::machine_key(&paths.certificates, log) else {
+                log(format!(
+                    "No S29 certificates found in path: '{}'",
+                    paths.certificates
+                ));
+                break 'load Trust::Nothing;
+            };
+            self.machine_key = key;
+            if !paths.select.is_empty() {
+                match s29::load_chain(&paths.certificates, &paths.select, &roots, log) {
+                    Some(chain) => {
+                        self.identity = self.machine_key.clone().map(|key| Identity { chain, key });
+                    }
+                    None => {
+                        log(format!(
+                            "Selected S29 certificate load failed: '{}'",
+                            paths.select
+                        ));
+                        break 'load Trust::NoIdentity;
+                    }
+                }
+                break 'load Trust::Roots(roots);
+            }
+            if let (Some(source), Some(key)) = (&self.certificate_source, &self.machine_key) {
+                self.identity = s29::ask_source(source, &paths, vin, &roots, key, log);
+            }
+            if self.identity.is_none() {
+                if !paths.json_request.is_empty()
+                    && !s29::write_request(&paths.json_request, vin, self.machine_key.as_ref(), log)
+                {
+                    log("External S29 certificate request generation failed".into());
+                }
+                if !paths.json_response.is_empty()
+                    && s29::store_responses(&paths.json_response, &paths.certificates, vin, log)
+                {
+                    log(format!(
+                        "External S29 response certificate stored in: '{}'",
+                        paths.json_response
+                    ));
+                }
+            }
+            Trust::Roots(roots)
+        };
+        for t in messages {
+            ctx.log(LogLevel::Ifh, || t);
+        }
+        if matches!(trust, Trust::NoIdentity) {
+            ctx.set_error(SEC(36))?;
+        }
+        Ok(trust)
+    }
+
+    /// `CreateBcSslStream`, `CreateSslStream`; the inner error is one that is only logged
+    fn start_tls(
+        &mut self,
+        ctx: &mut Ctx,
+        socket: TcpStream,
+        ip: Ipv4Addr,
+        roots: &[pki::Cert],
+    ) -> Result<std::result::Result<Wire, String>> {
+        let bouncy_castle = self.set.bouncy_castle;
+        let cancel = &self.rx.cancel;
+        let r = TlsStream::connect(socket, ip.into(), roots, cancel, bouncy_castle, |t| {
+            ctx.log(LogLevel::Ifh, || t)
+        });
+        let e = match r {
+            Ok(s) => return Ok(Ok(Wire::Tls(s))),
+            Err(e) => e,
+        };
+        if bouncy_castle {
+            let (kind, code) = match e {
+                TlsError::Io(_) => ("", IFH(3)),
+                _ => ("TLS ", SEC(2)),
+            };
+            self.log(ctx, || {
+                format!("*** CreateBcSslStream {kind}exception: {e}")
+            });
+            ctx.set_error(code)?;
+        } else if matches!(&e, TlsError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+            self.log(ctx, || "*** CreateSslStream auth timeout".into());
+        }
+        Ok(Err(e.to_string()))
+    }
+
+    /// `DoIpAuthenticate`
+    fn authenticate(&mut self, ctx: &mut Ctx) -> Result<bool> {
+        let timing = std::mem::replace(
+            &mut self.timing,
+            Timing {
+                std: 0,
+                nr78: 0,
+                retry_nr78: 0,
+            },
+        );
+        let r = self.authenticate_steps(ctx);
+        self.timing = timing;
+        r
+    }
+
+    fn authenticate_steps(&mut self, ctx: &mut Ctx) -> Result<bool> {
+        let request = [0x82, GATEWAY, 0xF1, 0x29, 0x08];
+        let Some(config) = self.auth_step(ctx, &request, 3, ["conf request", "conf response"])?
+        else {
+            return Ok(false);
+        };
+        let kind = config.data()[2];
+        self.log(ctx, || format!("DoIp auth configuration: {kind:02X}"));
+        let Some((chain, key)) = self
+            .identity
+            .as_ref()
+            .map(|i| (i.chain.clone(), i.key.clone()))
+        else {
+            self.log(ctx, || {
+                "*** No S29 certificate selected for DoIp authentication".into()
+            });
+            return Ok(false);
+        };
+        let request = s29::certificate_request(GATEWAY, &chain).map_err(Error::msg)?;
+        let Some(answer) =
+            self.auth_step(ctx, &request, 3 + 2 + 16, ["cert request", "cert response"])?
+        else {
+            return Ok(false);
+        };
+        let kind = answer.data()[2];
+        if kind != 0x11 {
+            self.log(ctx, || {
+                format!("*** DoIp auth cert response type invalid: {kind:02X}")
+            });
+            return Ok(false);
+        }
+        let problem = match s29::first_parameter(&answer.data()[3..]) {
+            None => "*** DoIp auth challenge parameter invalid",
+            Some(c) if c.len() < 16 => "*** DoIp auth challenge too short",
+            Some(_) => "",
+        };
+        if !problem.is_empty() {
+            self.log_tel(ctx, &answer.0, problem);
+            return Ok(false);
+        }
+        let challenge = s29::first_parameter(&answer.data()[3..]).unwrap_or_default();
+        let request = match s29::proof_request(GATEWAY, &key, challenge) {
+            Ok(r) => r,
+            Err(_) => {
+                self.log(ctx, || {
+                    "*** DoIp auth proof of ownership calculation failed".into()
+                });
+                return Ok(false);
+            }
+        };
+        // the original has the same text here as for the certificates
+        let Some(answer) = self.auth_step(ctx, &request, 3, ["proof request", "cert response"])?
+        else {
+            return Ok(false);
+        };
+        let kind = answer.data()[2];
+        if kind != 0x12 {
+            self.log(ctx, || {
+                format!("*** DoIp auth proof response type invalid: {kind:02X}")
+            });
+        }
+        Ok(kind == 0x12)
+    }
+
+    /// Sends a request of service 29 and checks the length and the service of the answer.
+    fn auth_step(
+        &mut self,
+        ctx: &mut Ctx,
+        request: &[u8],
+        min_len: usize,
+        [sent, received]: [&str; 2],
+    ) -> Result<Option<Answer>> {
+        let Ok(answer) = self.transmit_once(ctx, request)? else {
+            self.log(ctx, || format!("*** Sending DoIp auth {sent} failed"));
+            return Ok(None);
+        };
+        let answer = Answer(answer);
+        let data = answer.data();
+        if data.len() < min_len || data[0] != 0x29 | 0x40 {
+            self.log_tel(ctx, &answer.0, &format!("*** DoIp auth {received} invalid"));
+            return Ok(None);
+        }
+        Ok(Some(answer))
+    }
+
+    // ---- ICOM ----------------------------------------------------------------------------------
+
+    /// Reserves or releases the ICOM, if this is one.  The connection does not depend on the result.
+    fn reserve_icom(&self, ctx: &mut Ctx, host: &Conn, allocate: bool) {
+        let wanted = self.set.icom_allocate && (allocate || !self.set.icom_keep);
+        if !wanted || host.kind != ConnType::Icom {
+            return;
+        }
+        let name = if allocate { "Allocate" } else { "Deallocate" };
+        self.log(ctx, || format!("{name} ICOM at: {}", host.ip));
+        // the cancellation of a job must not prevent the release
+        let outcome = icom::request(host.ip, allocate, ICOM_TIMEOUT, || {
+            allocate && self.rx.cancel.load(Ordering::Relaxed)
+        });
+        self.log(ctx, || {
+            let result = match outcome {
+                icom::Outcome::Done(c) if c == 0 || !allocate => format!("ok: Code={c}"),
+                icom::Outcome::Done(c) => format!("rejected: Code={c}"),
+                icom::Outcome::Failed => "rejected: Code=-1".into(),
+                icom::Outcome::Timeout => "timeout".into(),
+                icom::Outcome::Cancelled => "cancelled".into(),
+            };
+            format!("{name} ICOM {result}")
+        });
+        self.log(ctx, || format!("{name} ICOM finished"));
     }
 
     fn is_connected(&self) -> bool {
@@ -417,23 +721,30 @@ impl EnetInterface {
     /// `InterfaceDisconnect(reconnect)`
     fn disconnect_net(&mut self, ctx: &mut Ctx, reconnect: bool) {
         self.log(ctx, || "Disconnect".into());
-        self.diag = None;
+        let messages = self.diag.take().map_or(&[][..], Diag::close);
+        for m in messages {
+            self.log(ctx, || m.to_string());
+        }
         self.control = None;
         if !reconnect {
-            self.host = None;
+            self.machine_key = None;
+            self.identity = None;
+            if let Some(host) = self.host.take() {
+                self.reserve_icom(ctx, &host, false);
+            }
         }
         self.reconnect_required = false;
     }
 
     /// Reconnects after an error; `false` if the vehicle cannot be reached any more
-    fn reconnect(&mut self, ctx: &mut Ctx) -> bool {
+    fn reconnect(&mut self, ctx: &mut Ctx) -> Result<bool> {
         self.disconnect_net(ctx, true);
-        if self.connect_net(ctx, true) {
-            return true;
+        if self.connect_net(ctx, true)? {
+            return Ok(true);
         }
         self.log(ctx, || "*** Reconnect failed".into());
         self.reconnect_required = true;
-        false
+        Ok(false)
     }
 
     // ---- DoIP routing --------------------------------------------------------------------------
@@ -596,23 +907,23 @@ impl EnetInterface {
         send: &[u8],
         name: &str,
         f: fn(&mut Self, &mut Ctx, &[u8]) -> std::io::Result<ErrorCode>,
-    ) -> ErrorCode {
+    ) -> Result<ErrorCode> {
         for _ in 0..3 {
             if !self.online(ctx) {
-                return IFH(3);
+                return Ok(IFH(3));
             }
             match f(self, ctx, send) {
-                Ok(r) => return r,
+                Ok(r) => return Ok(r),
                 Err(e) => {
                     self.log(ctx, || format!("{name} exception: {e}"));
-                    if !self.reconnect(ctx) {
-                        return IFH(3);
+                    if !self.reconnect(ctx)? {
+                        return Ok(IFH(3));
                     }
                     self.log(ctx, || "Reconnected: retrying".into());
                 }
             }
         }
-        IFH(3)
+        Ok(IFH(3))
     }
 
     /// `SendEnetData`
@@ -632,7 +943,7 @@ impl EnetInterface {
         let mut ack = self.receive_ack(ctx);
         if ack.is_none() {
             self.log(ctx, || "*** No ack received".into());
-            if !self.reconnect(ctx) {
+            if !self.reconnect(ctx).map_err(std::io::Error::other)? {
                 return Ok(IFH(3));
             }
             self.log(ctx, || "Reconnected: resending".into());
@@ -676,7 +987,7 @@ impl EnetInterface {
         let none = self.rx.lock().routing == Routing::None;
         if none {
             self.log(ctx, || "Routing activation required".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx) {
+            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
                 return Ok(IFH(3));
             }
         }
@@ -696,7 +1007,7 @@ impl EnetInterface {
         let mut ack = self.receive_ack(ctx);
         if ack.is_none() {
             self.log(ctx, || "*** No ack received".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx) {
+            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
                 return Ok(IFH(3));
             }
             self.log(ctx, || "Reconnected: resending".into());
@@ -710,7 +1021,7 @@ impl EnetInterface {
                 return Ok(IFH(3));
             }
             self.log(ctx, || "Nack received: resending".into());
-            if !self.activate_routing(ctx) && !self.reconnect(ctx) {
+            if !self.activate_routing(ctx) && !self.reconnect(ctx).map_err(std::io::Error::other)? {
                 return Ok(IFH(3));
             }
             ack = self.resend(ctx, &tel)?;
@@ -792,9 +1103,9 @@ impl EnetInterface {
             let tel = &send[..bmw_fast_len(send)?];
             self.log_tel(ctx, tel, "Send");
             let code = if self.doip {
-                self.send_retry(ctx, send, "SendDoIpData", Self::send_doip)
+                self.send_retry(ctx, send, "SendDoIpData", Self::send_doip)?
             } else {
-                self.send_retry(ctx, send, "SendEnetData", Self::send_hsfz)
+                self.send_retry(ctx, send, "SendEnetData", Self::send_hsfz)?
             };
             if code != ErrorCode::NONE {
                 let text = if code == IFH(9) {
@@ -977,6 +1288,7 @@ impl EnetInterface {
             ctx.log(LogLevel::Ifh, || {
                 format!("Using DoIpSslSecurityPath from ini file: '{v}'")
             });
+            self.set.paths.trusted = v;
         }
         if let Some(v) = get("XEthernet", "VehicleProtocol") {
             ctx.log(LogLevel::Ifh, || {
@@ -984,6 +1296,30 @@ impl EnetInterface {
             });
             self.set.vehicle_protocol = v;
         }
+    }
+}
+
+/// Result of loading the certificates for a secured connection
+enum Trust {
+    /// The certificates that may issue one for the vehicle
+    Roots(Vec<pki::Cert>),
+    /// This protocol cannot be used.
+    Nothing,
+    /// The selected certificates cannot be used, so no other protocol is tried either.
+    NoIdentity,
+}
+
+/// A BMW-FAST telegram with checksum
+struct Answer(Vec<u8>);
+
+impl Answer {
+    fn data(&self) -> &[u8] {
+        let at = match (self.0[0] & 0x3F, self.0[3]) {
+            (0, 0) => 6,
+            (0, _) => 4,
+            _ => 3,
+        };
+        &self.0[at..self.0.len() - 1]
     }
 }
 
@@ -1144,10 +1480,34 @@ impl EdInterface for EnetInterface {
             }
         }
         s.icom_allocate = number(&["EnetIcomAllocate"]).is_some_and(|v| v != 0);
+        s.icom_keep = number(&["EnetKeepIcomAllocated"]).is_some_and(|v| v != 0);
+        s.bouncy_castle = number(&["SslBC"]).map_or(s.bouncy_castle, |v| v != 0);
+        if let Some(v) = get(&["SslSecurityPath"]) {
+            s.paths.set_trusted(v);
+        }
+        for (target, name) in [
+            (&mut s.paths.certificates, "S29Path"),
+            (&mut s.paths.select, "selectCertificate"),
+            (&mut s.paths.json_request, "JSONRequestPath"),
+            (&mut s.paths.json_response, "JSONResponsePath"),
+        ] {
+            if let Some(v) = get(&[name]) {
+                *target = v;
+            }
+        }
         if !rplus && !Self::is_ipv4(&self.set.remote_host) {
             self.read_ini(ctx);
         }
         self.set.connect_timeout = self.set.connect_timeout.max(1000);
+        if self.is_ssl() && self.set.paths.select.is_empty() {
+            // creates the key, so that a certificate can be issued for it before the first connection
+            let path = &self.set.paths.certificates;
+            if s29::machine_key(path, &mut |t| ctx.log(LogLevel::Ifh, || t)).is_none() {
+                ctx.log(LogLevel::Ifh, || {
+                    format!("S29 certificate generation failed path: '{path}'")
+                });
+            }
+        }
     }
 
     fn connect(&mut self, ctx: &mut Ctx) -> Result<bool> {
@@ -1160,7 +1520,7 @@ impl EdInterface for EnetInterface {
             return Ok(true);
         }
         // a failed connection is not an error yet, the first transmission raises it
-        Ok(self.connect_net(ctx, false))
+        self.connect_net(ctx, false)
     }
 
     fn disconnect(&mut self, ctx: &mut Ctx) -> Result<bool> {
@@ -1213,7 +1573,7 @@ impl EdInterface for EnetInterface {
         self.online(ctx);
         if self.reconnect_required {
             self.disconnect_net(ctx, true);
-            if !self.connect_net(ctx, true) {
+            if !self.connect_net(ctx, true)? {
                 self.reconnect_required = true;
                 ctx.set_error(IFH(3))?;
                 return Ok(None);
@@ -1351,7 +1711,7 @@ impl EdInterface for EnetInterface {
         self.online(ctx);
         if self.reconnect_required {
             self.disconnect_net(ctx, true);
-            if !self.connect_net(ctx, true) {
+            if !self.connect_net(ctx, true)? {
                 self.reconnect_required = true;
                 ctx.set_error(IFH(3))?;
                 return Ok(NO_VOLTAGE);
