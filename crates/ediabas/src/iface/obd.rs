@@ -1,10 +1,14 @@
 //! `EdInterfaceObd` with its variants `EdInterfaceEdic` and `EdInterfaceAds`.
 
 use super::comm::{
-    lock, Comm, Command, Edic, Settings, Shared, Tel, Worker, ISO_TP_RESPONSE_OFFSET,
+    lock, Comm, Command, Edic, Settings, Shared, Worker, ISO_TP_RESPONSE_OFFSET,
     KWP1281_INIT_LONG_DELAY, TRANS_BUFFER_SIZE,
 };
 use super::line::{Control, Line, LineConfig, LineFeatures, LineProtocol, SerialLine};
+use super::params::{
+    Adapter, EdicCommand, KeepAlive, LineSetup, Parameters, Protocol, Retry, Timing, Transport,
+    DEFAULT_ANSWER_TIME,
+};
 use super::{
     adapter::{Bluetooth, CustomWifi},
     elm::ElmWifi,
@@ -21,8 +25,6 @@ use crate::simfile::SimAddr;
 use serialport::SerialPort;
 use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex, MutexGuard};
 use std::time::Duration;
-
-const DEFAULT_STD_TIMEOUT: i32 = 60000;
 
 /// What an OBD, EDIC or ADS interface is connected to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,48 +166,6 @@ pub(crate) enum Kind {
     Ads,
 }
 
-/// `ParTransmitFunc`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Protocol {
-    Ds2,
-    Kwp1281,
-    Concept3,
-    Kwp2000,
-    Kwp2000Bmw,
-    Kwp2000S,
-    BmwFast,
-    Tp16,
-    Tp20,
-    IsoTp,
-    Unsupported,
-}
-
-/// Transmission parameters (`ParXxx`), all times in ms.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Params {
-    pub protocol: Option<Protocol>,
-    pub timeout_std: i32,
-    pub timeout_tel_end: i32,
-    pub interbyte_time: i32,
-    pub regen_time: i32,
-    pub timeout_nr78: i32,
-    pub retry_nr78: i32,
-    pub request_time_nr21: i32,
-    pub request_time_nr23: i32,
-    pub retry_nr21: i32,
-    pub retry_nr23: i32,
-    pub wake_address: u8,
-    pub tester_present_time: i32,
-    pub tester_present: Tel,
-    pub start_comm: Tel,
-    /// `ParSendSetDtr`: DTR switches the transmitter
-    pub send_set_dtr: bool,
-    pub checksum_by_user: bool,
-    pub checksum_no_check: bool,
-    pub has_key_bytes: bool,
-    pub support_frequent: bool,
-}
-
 /// Position in the store for lines
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineKind {
@@ -260,8 +220,9 @@ pub(crate) struct ObdInterface {
     kind: Kind,
     session: Session,
     sim: Simulation,
-    par: Option<Vec<u32>>,
-    p: Params,
+    /// The numbers behind the parameters
+    words: Option<Vec<u32>>,
+    p: Parameters,
     edic: Edic,
     /// Belongs to the communication thread while it handles a request
     comm: Arc<Mutex<Comm>>,
@@ -296,8 +257,8 @@ impl ObdInterface {
             kind,
             session,
             sim: Simulation::default(),
-            par: None,
-            p: Params::default(),
+            words: None,
+            p: Parameters::default(),
             edic: Edic::default(),
             shared: comm.shared.clone(),
             comm: Arc::new(Mutex::new(comm)),
@@ -374,23 +335,28 @@ impl ObdInterface {
     }
 
     /// The setting of baud rate and signals in the `CommParameter` setter
-    fn set_line(&mut self, baud: i32, even: bool, dtr: bool) -> bool {
+    fn set_line(&mut self) -> bool {
+        let LineSetup {
+            baud,
+            even_parity,
+            dtr,
+        } = self.p.line;
         let mut c = self.comm();
         let ok = match &mut c.line {
             Line::Adapter(a) => {
-                let ok = a.set_config(LineConfig::new(LineProtocol::Uart, baud, even));
+                let ok = a.set_config(LineConfig::new(LineProtocol::Uart, baud, even_parity));
                 if !ok {
                     return false;
                 }
-                a.set_interbyte_time(0);
+                a.set_interbyte_time(Duration::ZERO);
                 ok
             }
             Line::Serial(s) => s
-                .configure(baud, even)
+                .configure(baud, even_parity)
                 .and_then(|_| s.update_lines(dtr, false))
                 .is_ok(),
         };
-        (c.baud, c.even_parity) = (baud, even);
+        (c.baud, c.even_parity) = (baud, even_parity);
         ok
     }
 
@@ -408,64 +374,37 @@ impl ObdInterface {
         self.kind == Kind::Edic
     }
 
-    /// `EvalChecksumPar` for an optional parameter
-    fn eval_checksum(&mut self, par: &[u32], index: usize) {
-        if let Some(v) = par.get(index) {
-            self.p.checksum_by_user = v & 1 == 0;
-            self.p.checksum_no_check = v & 2 != 0;
-        }
-    }
-
-    /// Timing parameters of the concepts 1, 2, 3, 5 and 6
-    fn std_times(&mut self, par: &[u32]) -> Result<()> {
-        self.p.timeout_std = par[5] as i32;
-        self.p.regen_time = par[6] as i32;
-        // the original accepts 7 parameters for some concepts, but reads 8
-        self.p.timeout_tel_end = *par.get(7).ok_or(Failure::Malformed)? as i32;
-        Ok(())
-    }
-
     /// `CommParameter` setter
     fn apply_parameter(&mut self, new: Option<Vec<u32>>) -> Result<()> {
         self.stop_thread();
-        self.par = new;
-        let par = self.par.clone();
-        let edic_par = par.as_ref().is_some_and(|p| p.first() == Some(&0));
+        self.words = new;
+        let words = self.words.clone();
+        let edic = words.as_ref().is_some_and(|w| w.first() == Some(&0));
         if self.is_edic() {
-            if let Some(p) = &par {
-                if p.is_empty() || (p.len() > 4 && p[0] == 0 && p[4] == 0) {
-                    log_words(&self.session.log, p, || "EDIC CommParameter ignored".into());
+            if let Some(w) = &words {
+                if w.is_empty() || (w.len() > 4 && w[0] == 0 && w[4] == 0) {
+                    log_words(&self.session.log, w, || "EDIC CommParameter ignored".into());
                     return Ok(());
                 }
             }
         }
         self.shared.set_answer_len([0; 2]);
-        self.p = if edic_par {
-            let old = std::mem::take(&mut self.p);
-            Params {
-                timeout_std: old.timeout_std,
-                timeout_tel_end: old.timeout_tel_end,
-                interbyte_time: old.interbyte_time,
-                regen_time: old.regen_time,
-                timeout_nr78: old.timeout_nr78,
-                retry_nr78: old.retry_nr78,
-                request_time_nr21: old.request_time_nr21,
-                request_time_nr23: old.request_time_nr23,
-                retry_nr21: old.retry_nr21,
-                retry_nr23: old.retry_nr23,
-                ..Default::default()
-            }
-        } else {
-            Params::default()
+        self.p = Parameters {
+            timing: if edic {
+                self.p.timing
+            } else {
+                Timing::default()
+            },
+            ..Default::default()
         };
         self.comm().reset_protocol();
         self.sim.addr = SimAddr::default();
-        let Some(par) = par else { return Ok(()) };
-        if par.is_empty() {
+        let Some(words) = words else { return Ok(()) };
+        if words.is_empty() {
             self.session.log.text("*** Parameter length too short: 0");
             return Err(IFH(41).into());
         }
-        log_words(&self.session.log, &par, || {
+        log_words(&self.session.log, &words, || {
             format!(
                 "{} CommParameter Port={}, {}, BitBang={}",
                 self.interface_name(),
@@ -478,387 +417,196 @@ impl ObdInterface {
                 }
             )
         });
-        let concept = par[0];
-        if self.set.disabled_concepts.contains(&concept) {
+        if self.set.disabled_concepts.contains(&words[0]) {
             self.session
                 .log
-                .ifh(|| format!("*** Concept {concept:04X} disabled"));
+                .ifh(|| format!("*** Concept {:04X} disabled", words[0]));
             return Err(IFH(14).into());
         }
-        let echo = self.comm().echo();
-        let simulation = self.simulated();
-        let n = par.len();
-        let mut std_timeout = false;
-        // settings of the line for the concepts, with DTR during idle times
-        let mut baud = par.get(1).map_or(0, |&v| v as i32);
-        let mut even = false;
-        let mut dtr = false;
-        match concept {
-            0x0000 => {
-                if !self.is_edic() {
-                    self.session.log.text("*** No EDIC simulation mode");
-                    return Err(IFH(14).into());
-                }
-                if n < 5 {
-                    self.session
-                        .log
-                        .ifh(|| format!("*** Concept 0 parameter length too short: {n}"));
-                    return Err(IFH(41).into());
-                }
-                self.p.protocol = Some(match par[4] {
-                    0x81 => Protocol::Kwp2000,
-                    0xA4 => Protocol::Tp16,
-                    0xA5 => Protocol::Tp20,
-                    0xAA => Protocol::IsoTp,
-                    _ => Protocol::Unsupported,
-                });
-                let protocol = match par[4] {
-                    0xA5 => Some((LineProtocol::Tp20, "TP2.0")),
-                    0xAA => Some((LineProtocol::IsoTp, "ISO-TP")),
-                    _ => None,
-                };
-                if let (Some((protocol, name)), false) = (protocol, simulation) {
-                    let done = match &mut self.comm().line {
-                        Line::Adapter(a) => a.set_config(LineConfig::new(protocol, 500000, false)),
-                        Line::Serial(_) => false,
-                    };
-                    if !done {
-                        self.session
-                            .log
-                            .ifh(|| format!("*** Set {name} protocol failed"));
-                        self.session.tolerate(IFH(41))?;
-                    }
-                }
-                self.p.send_set_dtr = true;
-                self.p.has_key_bytes = true;
-                self.p.support_frequent = true;
-                return Ok(());
+        let adapter = Adapter {
+            edic: self.is_edic(),
+            echo: self.comm().echo(),
+        };
+        let (parameters, problem) = match Parameters::parse(&words, adapter, self.p.timing) {
+            Ok(p) => (p, None),
+            Err(r) => (*r.parameters, Some(r.problem)),
+        };
+        self.p = parameters;
+        self.shared.set_answer_len([self.p.answer_len, 0]);
+        self.shared.set_connected(self.p.connected);
+        if let Some(problem) = problem {
+            if let Some(m) = problem.message() {
+                self.session.log.text(&m);
             }
-            1..=3 => {
-                if echo {
-                    // only with ADS adapter
-                    return Err(IFH(6).into());
-                }
-                if n < 7 {
-                    return Err(IFH(41).into());
-                }
-                self.eval_checksum(&par, 9);
-                let (len, protocol) = match concept {
-                    1 => (-2, Protocol::Ds2),
-                    2 => (1, Protocol::Kwp1281),
-                    _ => (52, Protocol::Concept3),
-                };
-                self.shared.set_answer_len([len, 0]);
-                if concept == 1 {
-                    even = true;
-                } else {
-                    baud = 9600;
-                    self.p.send_set_dtr = true;
-                }
-                self.p.protocol = Some(protocol);
-                if concept != 1 {
-                    self.p.wake_address = par[2] as u8;
-                }
-                self.std_times(&par)?;
-                std_timeout = true;
-                self.p.support_frequent = concept != 2;
-                self.shared.set_connected(concept == 1);
-                if concept != 1 {
-                    self.p.has_key_bytes = true;
-                    self.sim.addr.wake = Some(self.p.wake_address as i32);
-                }
-            }
-            5 | 6 => {
-                if n < 8 {
-                    return Err(IFH(41).into());
-                }
-                self.eval_checksum(&par, 9);
-                self.shared.set_answer_len([-1, 0]);
-                even = true;
-                self.p.protocol = Some(Protocol::Ds2);
-                self.std_times(&par)?;
-                std_timeout = true;
-                self.p.interbyte_time = par.get(8).map_or(0, |&v| v as i32);
-                self.p.send_set_dtr = concept == 6 && !echo;
-                self.p.support_frequent = true;
-                self.shared.set_connected(true);
-            }
-            0x010B => {
-                self.session
-                    .log
-                    .text("*** Concept KWP2000 standard not implemented");
-                return Err(IFH(14).into());
-            }
-            0x010C => {
-                if n < 33 {
-                    return Err(IFH(41).into());
-                }
-                self.eval_checksum(&par, 33);
-                self.p.protocol = Some(Protocol::Kwp2000Bmw);
-                self.kwp_times(&par);
-                self.p.tester_present_time = par[8] as i32;
-                for (at, start) in [(9, false), (21, true)] {
-                    let len = par[at] as i32;
-                    if len > 11 {
-                        return Err(IFH(41).into());
-                    }
-                    let tel = Tel::new(&par[at + 1..][..len.max(0) as usize]);
-                    *if start {
-                        &mut self.p.start_comm
-                    } else {
-                        &mut self.p.tester_present
-                    } = tel;
-                }
-                self.p.send_set_dtr = !echo;
-                self.p.support_frequent = true;
-                self.shared.set_connected(true);
-            }
-            0x010D => {
-                if n < 7 {
-                    return Err(IFH(41).into());
-                }
-                self.eval_checksum(&par, 21);
-                self.p.protocol = Some(Protocol::Kwp2000S);
-                even = true;
-                self.p.send_set_dtr = !echo;
-                self.p.timeout_std = par[2] as i32;
-                self.p.regen_time = par[3] as i32;
-                self.p.timeout_tel_end = par[4] as i32;
-                self.p.interbyte_time = par[5] as i32;
-                self.p.timeout_nr78 = *par.get(7).ok_or(Failure::Malformed)? as i32;
-                self.p.retry_nr78 = par[6] as i32;
-            }
-            0x010F => {
-                if n < 7 {
-                    return Err(IFH(41).into());
-                }
-                self.eval_checksum(&par, 7);
-                self.p.protocol = Some(Protocol::BmwFast);
-                dtr = echo;
-                self.p.send_set_dtr = !echo;
-                self.p.timeout_std = par[2] as i32;
-                self.p.regen_time = par[3] as i32;
-                self.p.timeout_tel_end = par[4] as i32;
-                self.p.timeout_nr78 = par[6] as i32;
-                self.p.retry_nr78 = par[5] as i32;
-            }
-            0x0110 => {
-                if n < 30 {
-                    return Err(IFH(41).into());
-                }
-                self.p.protocol = Some(Protocol::BmwFast);
-                dtr = echo;
-                self.p.send_set_dtr = !echo;
-                baud = 115200;
-                self.p.timeout_std = par[7] as i32;
-                self.p.timeout_tel_end = 10;
-                self.p.regen_time = par[8] as i32;
-                self.p.timeout_nr78 = par[9] as i32;
-                self.p.retry_nr78 = par[10] as i32;
-            }
-            _ => {
-                self.session
-                    .log
-                    .ifh(|| format!("*** Concept not implemented: {concept:04X}"));
-                return Err(IFH(14).into());
-            }
+            return Err(problem.into());
         }
-        if std_timeout && self.p.timeout_std <= 0 {
-            self.p.timeout_std = DEFAULT_STD_TIMEOUT;
-            self.session
-                .log
-                .ifh(|| format!("No timeout specified, using: {DEFAULT_STD_TIMEOUT}"));
+        if let Some(Protocol::Kwp1281 { wake } | Protocol::Concept3 { wake }) = self.p.protocol {
+            self.sim.addr.wake = Some(wake.into());
         }
-        if simulation {
+        if let Some(t) = self.p.transport() {
+            return self.set_transport(t);
+        }
+        if self.p.default_time() {
+            self.session.log.ifh(|| {
+                let time = DEFAULT_ANSWER_TIME.as_millis();
+                format!("No timeout specified, using: {time}")
+            });
+        }
+        if self.simulated() {
             return Ok(());
         }
         self.start_thread();
-        if self.set_line(baud, even, dtr) {
+        if self.set_line() {
             return Ok(());
         }
         Err(IFH(41).into())
     }
 
-    fn kwp_times(&mut self, par: &[u32]) {
-        self.p.timeout_std = par[2] as i32;
-        self.p.regen_time = par[3] as i32;
-        self.p.timeout_tel_end = par[4] as i32;
-        self.p.interbyte_time = par[5] as i32;
-        self.p.timeout_nr78 = par[7] as i32;
-        self.p.retry_nr78 = par[6] as i32;
+    /// Prepares the adapter for the CAN protocols of an EDIC.
+    fn set_transport(&mut self, transport: Transport) -> Result<()> {
+        let (protocol, name) = match transport {
+            Transport::Tp20 => (LineProtocol::Tp20, "TP2.0"),
+            Transport::IsoTp => (LineProtocol::IsoTp, "ISO-TP"),
+            _ => return Ok(()),
+        };
+        if self.simulated() {
+            return Ok(());
+        }
+        let done = match &mut self.comm().line {
+            Line::Adapter(a) => a.set_config(LineConfig::new(protocol, 500000, false)),
+            Line::Serial(_) => false,
+        };
+        if !done {
+            self.session
+                .log
+                .ifh(|| format!("*** Set {name} protocol failed"));
+            if let Err(e) = self.session.tolerate(IFH(41)) {
+                // the job ends here, but the next one can go on with these parameters
+                self.p.send_dtr = false;
+                self.p.has_key_bytes = false;
+                self.p.supports_frequent = false;
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     /// EDIC commands selected by the second answer length; `false` for data transmission
     fn edic_command(&mut self, send: &[u8]) -> Result<bool> {
-        let command = self.shared.answer_len(1);
+        let command = self.shared.answer_len(1) as u16;
         if command == 0 {
             return Ok(false);
         }
-        if self.p.protocol == Some(Protocol::Unsupported) {
+        if self.p.transport() == Some(Transport::Unsupported) {
             self.session.log.text("*** EDIC transport unsupported");
             return Err(IFH(11).into());
         }
-        let par = self.par.clone().unwrap_or_default();
-        let is = |len: usize, protocol: u32| par.len() >= len && par[4] == protocol;
-        let word = |i: usize| par[i].wrapping_add(par[i + 1] << 8) as i32;
-        let long = |i: usize| {
-            (word(i) as u32)
-                .wrapping_add(par[i + 2] << 16)
-                .wrapping_add(par[i + 3] << 24) as i32
-        };
-        let tel = |i: usize, len: u8| -> Result<Tel> {
-            Ok(Tel::new(
-                par.get(i..i + len as usize).ok_or(Failure::Malformed)?,
-            ))
-        };
-        match command as u16 {
-            1 => {
-                if is(89, 0x81) {
-                    self.edic.tester = par[88] as u8;
-                    self.edic.ecu = par[5] as u8;
-                    self.sim.addr.ecu = Some(self.edic.ecu as i32);
-                    let (t, e) = (self.edic.tester, self.edic.ecu);
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC Tester: {t:02X}, Ecu: {e:02X}"));
-                    let list = |a: usize, b: usize| {
-                        (a..b)
-                            .step_by(2)
-                            .map(|i| word(i).to_string())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    };
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC W1-W5: {}", list(23, 35)));
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC P1-P4: {}", list(35, 43)));
-                    self.edic.w1 = word(23);
-                    self.edic.w2 = word(25);
-                    self.edic.w3 = word(27);
-                    self.edic.w4a = word(29);
-                    self.edic.w4 = word(31);
-                    self.edic.tester_present_time = word(60);
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC Tester present time: {}", word(60)));
-                    if self.p.tester_present.len > 11 {
-                        return Err(IFH(10).into());
-                    }
-                    self.edic.tester_present = tel(49, par[47] as u8)?;
-                    self.session
-                        .log
-                        .data(self.edic.tester_present.data(), "EDIC tester present");
-                    self.shared.set_retry(Some(KWP1281_INIT_LONG_DELAY), 1);
-                    self.p.timeout_std = word(37);
-                    self.p.timeout_tel_end = word(35);
-                    self.p.interbyte_time = word(41);
-                    self.p.regen_time = word(39);
-                    self.p.request_time_nr21 = 500;
-                    self.p.request_time_nr23 = 500;
-                    self.p.retry_nr21 = 240;
-                    self.p.retry_nr23 = 240;
-                    self.p.timeout_nr78 = 5000;
-                    self.p.retry_nr78 = 50;
-                }
-                Ok(true)
+        let words = self.words.as_deref().unwrap_or_default();
+        let command = EdicCommand::parse(command, words, send)?;
+        let timing = command.timing();
+        let log = &self.session.log;
+        match command {
+            EdicCommand::Transmit => return Ok(false),
+            EdicCommand::Other => {}
+            EdicCommand::KLine {
+                tester,
+                ecu,
+                w,
+                p,
+                interval,
+                telegram,
+            } => {
+                (self.edic.tester, self.edic.ecu) = (tester, ecu);
+                self.sim.addr.ecu = Some(ecu.into());
+                log.ifh(|| format!("EDIC Tester: {tester:02X}, Ecu: {ecu:02X}"));
+                let list = |times: &[Duration]| {
+                    let texts: Vec<_> = times.iter().map(|t| t.as_millis().to_string()).collect();
+                    texts.join(" ")
+                };
+                log.ifh(|| format!("EDIC W1-W5: {}", list(&w)));
+                log.ifh(|| format!("EDIC P1-P4: {}", list(&p)));
+                self.edic.w = w;
+                self.set_keep_alive(interval, telegram)?;
+                self.shared.set_retry(Some(KWP1281_INIT_LONG_DELAY), 1);
             }
-            2 => {
-                if is(6, 0x81) {
-                    let wake = par[5] as u8 & 0x7F;
-                    self.edic.wake = if wake.count_ones().is_multiple_of(2) {
-                        wake | 0x80
-                    } else {
-                        wake
-                    };
-                    self.sim.addr = SimAddr {
-                        ecu: Some(self.edic.ecu as i32),
-                        wake: Some(self.edic.wake as i32),
-                    };
-                    let w = self.edic.wake;
-                    self.session.log.ifh(|| format!("EDIC Wake: {w:02X}"));
-                }
-                Ok(true)
+            EdicCommand::WakeAddress(wake) => {
+                self.edic.wake = wake;
+                self.sim.addr = SimAddr {
+                    ecu: Some(self.edic.ecu.into()),
+                    wake: Some(wake.into()),
+                };
+                log.ifh(|| format!("EDIC Wake: {wake:02X}"));
             }
-            4 => {
-                if is(74, 0xA5) {
-                    let (w, t, e) = (par[5] as u8, par[70] as u8, par[71] as u8);
-                    (self.edic.wake, self.edic.tester, self.edic.ecu) = (w, t, e);
-                    self.sim.addr = SimAddr {
-                        ecu: Some(e as i32),
-                        wake: Some(w as i32),
-                    };
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC CAN: {w:02X}, Tester: {t:02X}, Ecu: {e:02X}"));
-                    self.shared.set_retry(None, 3);
-                    self.p.timeout_std = 600;
-                    self.p.timeout_tel_end = 200;
-                    self.p.interbyte_time = 0;
-                    self.p.regen_time = 0;
-                    self.p.request_time_nr21 = 1;
-                    self.p.request_time_nr23 = 1;
-                    self.p.retry_nr21 = 240;
-                    self.p.retry_nr23 = 240;
-                    self.p.timeout_nr78 = 2000;
-                    self.p.retry_nr78 = 50;
-                    *lock(&self.shared.key_bytes) = vec![0xDA, 0x8F, w, 0x54, 0x50];
-                }
-                Ok(true)
+            EdicCommand::Tp20 { wake, tester, ecu } => {
+                (self.edic.wake, self.edic.tester, self.edic.ecu) = (wake, tester, ecu);
+                self.sim.addr = SimAddr {
+                    ecu: Some(ecu.into()),
+                    wake: Some(wake.into()),
+                };
+                log.ifh(|| format!("EDIC CAN: {wake:02X}, Tester: {tester:02X}, Ecu: {ecu:02X}"));
+                self.shared.set_retry(None, 3);
+                *lock(&self.shared.key_bytes) = vec![0xDA, 0x8F, wake, 0x54, 0x50];
             }
-            0x91 => {
-                if is(86, 0xAA) && send.len() >= 15 && send[1] == 0xAA {
-                    let hi = *send.get(15).ok_or(Failure::Malformed)?;
-                    self.edic.tester_can = u16::from_le_bytes([send[14], hi]);
-                    self.edic.ecu_can = u16::from_le_bytes([send[10], send[11]]);
-                    self.sim.addr.ecu = Some(self.edic.ecu_can as i32);
-                    let (t, e) = (self.edic.tester_can, self.edic.ecu_can);
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC ISO-TP: Tester: {t:03X}, Ecu: {e:03X}"));
-                    self.edic.tester_present_time = word(72);
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC Tester present time: {}", word(72)));
-                    if self.p.tester_present.len > 10 {
-                        return Err(IFH(10).into());
-                    }
-                    self.edic.tester_present = tel(77, par[76] as u8)?;
-                    self.session
-                        .log
-                        .data(self.edic.tester_present.data(), "EDIC tester present");
-                    self.shared.set_retry(None, 3);
-                    self.p.timeout_std = long(48);
-                    self.p.timeout_nr78 = long(56);
-                    let (a, b) = (self.p.timeout_std, self.p.timeout_nr78);
-                    self.session
-                        .log
-                        .ifh(|| format!("EDIC UDS P2={a}, P2Ext={b}"));
-                    self.p.retry_nr78 = 50;
-                    self.p.timeout_tel_end = 200;
-                    self.p.interbyte_time = 0;
-                    self.p.regen_time = 0;
-                }
-                Ok(true)
+            EdicCommand::IsoTp {
+                tester,
+                ecu,
+                answer,
+                pending,
+                interval,
+                telegram,
+            } => {
+                (self.edic.tester_can, self.edic.ecu_can) = (tester, ecu);
+                self.sim.addr.ecu = Some(ecu.into());
+                log.ifh(|| format!("EDIC ISO-TP: Tester: {tester:03X}, Ecu: {ecu:03X}"));
+                self.set_keep_alive(interval, telegram)?;
+                self.shared.set_retry(None, 3);
+                self.session.log.ifh(|| {
+                    let (a, b) = (answer.as_millis(), pending.as_millis());
+                    format!("EDIC UDS P2={a}, P2Ext={b}")
+                });
+                self.p.timing = Timing {
+                    answer,
+                    end: Duration::from_millis(200),
+                    interbyte: Duration::ZERO,
+                    regeneration: Duration::ZERO,
+                    pending: Retry {
+                        time: pending,
+                        count: 50,
+                    },
+                    // the original does not touch the others
+                    ..self.p.timing
+                };
             }
-            0x10 | 0x82 | 0x84 => Ok(false),
-            _ => Ok(true),
         }
+        if let Some(t) = timing {
+            self.p.timing = t;
+        }
+        Ok(true)
+    }
+
+    fn set_keep_alive(&mut self, interval: Duration, telegram: Option<Vec<u8>>) -> Result<()> {
+        self.edic.keep_alive.interval = interval;
+        self.session
+            .log
+            .ifh(|| format!("EDIC Tester present time: {}", interval.as_millis()));
+        let telegram = telegram.ok_or(Failure::Malformed)?;
+        self.session.log.data(&telegram, "EDIC tester present");
+        self.edic.keep_alive = KeepAlive { interval, telegram };
+        Ok(())
     }
 
     /// Data transmission in simulation mode
     fn transmit_simulated(&mut self, send: &[u8]) -> Result<Vec<u8>> {
         let mut request = send.to_vec();
         let mut addr = self.sim.addr;
-        let protocol = self.p.protocol;
-        if self.is_edic() && protocol == Some(Protocol::IsoTp) {
+        let transport = self.p.transport();
+        if transport == Some(Transport::IsoTp) {
             if send.is_empty() {
                 // tester present check
-                if self.edic.tester_present.len > 0 {
+                if !self.edic.keep_alive.telegram.is_empty() {
                     let r = self.sim.transmit(
                         &self.session.log,
-                        self.edic.tester_present.data(),
+                        &self.edic.keep_alive.telegram,
                         addr,
                         false,
                     )?;
@@ -881,13 +629,13 @@ impl ObdInterface {
                     .log
                     .ifh(|| format!("Overriding UDS ECU CAN ID with {v:04X}"));
             }
-        } else if self.is_edic() && send.is_empty() && protocol == Some(Protocol::Tp20) {
+        } else if send.is_empty() && transport == Some(Transport::Tp20) {
             let r = self.sim.transmit(&self.session.log, &[0x3E], addr, false)?;
             if matches!(r.as_deref(), Some([0x81, 0xF1, _, 0x7E, _])) {
                 return Ok(Vec::new());
             }
             return Err(IFH(9).into());
-        } else if self.is_edic() && send.is_empty() && protocol == Some(Protocol::Kwp2000) {
+        } else if send.is_empty() && transport == Some(Transport::KLine) {
             if self.sim.key_bytes(&self.session.log, addr)?.is_none() {
                 return Err(IFH(9).into());
             }
@@ -897,12 +645,12 @@ impl ObdInterface {
             &self.session.log,
             &request,
             addr,
-            protocol == Some(Protocol::BmwFast),
+            self.p.protocol == Some(Protocol::BmwFast),
         )?
         else {
             return Err(IFH(9).into());
         };
-        if self.is_edic() && protocol == Some(Protocol::IsoTp) {
+        if transport == Some(Transport::IsoTp) {
             let mut r = vec![0; ISO_TP_RESPONSE_OFFSET];
             r[..2].copy_from_slice(&self.edic.tester_can.to_le_bytes());
             r[15] = 1;
@@ -957,7 +705,7 @@ impl EdInterface for ObdInterface {
     }
 
     fn connect(&mut self) -> Result<()> {
-        self.par = None;
+        self.words = None;
         self.shared.set_answer_len([0; 2]);
         let kind = self.interface_type().to_string();
         self.sim.load_interface(&mut self.session, &kind);
@@ -1075,7 +823,7 @@ impl EdInterface for ObdInterface {
                 .text("Frequent mode active, stopping before transmission");
             self.stop_frequent()?;
         }
-        if self.par.is_none() {
+        if self.words.is_none() {
             return Err(IFH(6).into());
         }
         if send.len() > TRANS_BUFFER_SIZE {
@@ -1089,9 +837,9 @@ impl EdInterface for ObdInterface {
 
     fn transmit_frequent(&mut self, send: &[u8]) -> Result<()> {
         self.session.log.data(send, "Send Frequent");
-        if self.par.is_none() || !self.p.support_frequent || send.is_empty() {
-            if self.par.is_some() {
-                let m = if self.p.support_frequent {
+        if self.words.is_none() || !self.p.supports_frequent || send.is_empty() {
+            if self.words.is_some() {
+                let m = if self.p.supports_frequent {
                     "No frequent send data"
                 } else {
                     "Frequent not supported"
@@ -1120,10 +868,10 @@ impl EdInterface for ObdInterface {
 
     fn receive_frequent(&mut self) -> Result<Vec<u8>> {
         self.session.log.text("ReceiveFrequent");
-        if self.par.is_none() {
+        if self.words.is_none() {
             return Err(IFH(6).into());
         }
-        if !self.p.support_frequent {
+        if !self.p.supports_frequent {
             return Ok(Vec::new());
         }
         if self.simulated() {
@@ -1230,7 +978,7 @@ impl EdInterface for ObdInterface {
         if !simulation {
             self.start_thread();
         }
-        if self.par.is_none() || !self.p.has_key_bytes {
+        if self.words.is_none() || !self.p.has_key_bytes {
             return Ok(Vec::new());
         }
         let stored = |s: &Shared| lock(&s.key_bytes).clone();

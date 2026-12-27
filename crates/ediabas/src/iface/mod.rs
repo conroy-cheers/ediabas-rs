@@ -8,6 +8,7 @@ mod hsfz;
 mod icom;
 mod line;
 mod obd;
+mod params;
 mod pki;
 mod s29;
 mod tls;

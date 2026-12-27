@@ -40,11 +40,25 @@ impl LineConfig {
     }
 }
 
-/// Deadlines of `ReceiveData` in ms: first byte and pause between bytes
+/// Deadlines of `ReceiveData`: first byte and pause between bytes
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
-    pub first: i32,
-    pub end: i32,
+    pub first: Duration,
+    pub end: Duration,
+}
+
+impl Timeouts {
+    pub fn plus(self, time: Duration) -> Self {
+        Timeouts {
+            first: self.first + time,
+            end: self.end + time,
+        }
+    }
+}
+
+/// Is a full millisecond more than `time` over?
+fn expired(start: Instant, time: Duration) -> bool {
+    start.elapsed().as_millis() > time.as_millis()
 }
 
 /// `EdBluetoothInterface`, `EdCustomWiFiInterface` and `EdElmWifiInterface`.  Bit banging is an
@@ -58,7 +72,7 @@ pub(crate) trait Adapter: Send {
     fn connect(&mut self, port: &str) -> bool;
     fn disconnect(&mut self) -> bool;
     fn set_config(&mut self, c: LineConfig) -> bool;
-    fn set_interbyte_time(&mut self, time: i32);
+    fn set_interbyte_time(&mut self, time: Duration);
     fn set_can_ids(&mut self, tx: i32, rx: i32, flags: u8);
     fn purge(&mut self) -> bool;
     fn send(&mut self, data: &[u8], set_dtr: bool) -> bool;
@@ -71,7 +85,7 @@ pub(crate) trait Adapter: Send {
         width: i32,
         set_dtr: bool,
         both_lines: bool,
-        key_delay: i32,
+        key_delay: Duration,
     ) -> bool;
     /// A telegram did not fit into the buffer: an exception in the original
     fn overflow(&mut self) {}
@@ -122,11 +136,9 @@ impl Event {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.1.notify_one();
     }
-    pub fn wait(&self, ms: u64) {
+    pub fn wait(&self, time: Duration) {
         let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let r = self
-            .1
-            .wait_timeout_while(g, Duration::from_millis(ms), |set| !*set);
+        let r = self.1.wait_timeout_while(g, time, |set| !*set);
         *r.unwrap_or_else(PoisonError::into_inner).0 = false;
     }
 }
@@ -275,7 +287,6 @@ impl SerialLine {
         len: usize,
         t: Timeouts,
     ) -> serialport::Result<Option<usize>> {
-        let expired = |start: Instant, ms: i32| start.elapsed().as_millis() as i64 > ms as i64;
         let mut start = Instant::now();
         let mut last = loop {
             let n = self.available()?;

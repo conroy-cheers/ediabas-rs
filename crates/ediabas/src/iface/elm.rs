@@ -1,11 +1,11 @@
 //! ELM327 adapters for D-CAN (`EdElmInterface`, `EdElmWifiInterface`).
 
 use super::adapter::{port_fields, NetStream};
-use super::checksum_sum;
 use super::comm::lock;
 use super::line::{
     log_failure, sleep_ms, Adapter, Control, Event, LineConfig, LineProtocol, Timeouts,
 };
+use super::{checksum_sum, millis};
 use crate::dotnet::{is_white, parse_f64, starts_with_ignore_case, to_i32_dec};
 use crate::log::Log;
 use std::collections::VecDeque;
@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 const PORT_ID: &str = "ELM327WIFI";
 const DEFAULT_IP: &str = "192.168.0.10";
 const DEFAULT_PORT: i32 = 35000;
-const READ_TIMEOUT_OFFSET: i32 = 1000;
-const COMMAND_TIMEOUT: i32 = 1500;
-const DATA_TIMEOUT: i32 = 2000;
+const READ_TIMEOUT_OFFSET: Duration = Duration::from_millis(1000);
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
+const DATA_TIMEOUT: Duration = Duration::from_millis(2000);
 const DATA_FULL_TIMEOUT: i32 = 500;
 const DATA_FULL_FUNC_TIMEOUT: i32 = 200;
 const CAN_BLOCK_SIZE: u8 = 3;
@@ -99,10 +99,6 @@ fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn expired(start: Instant, ms: i32) -> bool {
-    start.elapsed() > Duration::from_millis(ms.max(0) as u64)
-}
-
 /// A CAN telegram: identifier and data
 type Frame = (i32, Vec<u8>);
 
@@ -138,7 +134,7 @@ impl Elm {
 
     fn pause(&self) {
         if self.threaded {
-            self.shared.request.wait(10);
+            self.shared.request.wait(Duration::from_millis(10));
         } else {
             sleep_ms(10);
         }
@@ -150,7 +146,7 @@ impl Elm {
         if self.shared.control.cancelled() {
             return Ok(None);
         }
-        Ok((self.stream.read(&mut b, 2000)? == 1).then_some(b[0]))
+        Ok((self.stream.read(&mut b, DATA_TIMEOUT)? == 1).then_some(b[0]))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -276,7 +272,7 @@ impl Elm {
     }
 
     /// `Elm327LeaveDataMode`
-    fn leave_data_mode(&mut self, timeout: i32) -> io::Result<bool> {
+    fn leave_data_mode(&mut self, timeout: Duration) -> io::Result<bool> {
         if self.transport != Transport::Standard {
             self.data_mode = false;
             self.shared.receiving.store(false, SeqCst);
@@ -315,7 +311,7 @@ impl Elm {
                     return Ok(true);
                 }
             }
-            if expired(start, timeout) {
+            if start.elapsed() > timeout {
                 self.log("*** ELM leave data mode timeout");
                 return Ok(false);
             }
@@ -327,7 +323,7 @@ impl Elm {
     }
 
     /// `Elm327ReceiveAnswer`: a command answer up to the prompt or a line with CAN data
-    fn receive_answer(&mut self, timeout: i32, can_data: bool) -> io::Result<String> {
+    fn receive_answer(&mut self, timeout: Duration, can_data: bool) -> io::Result<String> {
         let mut answer = String::new();
         let start = Instant::now();
         loop {
@@ -351,7 +347,7 @@ impl Elm {
                     return Ok(answer);
                 }
             }
-            if expired(start, timeout) {
+            if start.elapsed() > timeout {
                 self.log("ELM rec timeout");
                 return Ok(String::new());
             }
@@ -363,7 +359,7 @@ impl Elm {
     }
 
     /// `Elm327DataFullAnswer`: the next line of an answer of an adapter with ISO-TP support
-    fn full_answer(&mut self, timeout: i32) -> io::Result<String> {
+    fn full_answer(&mut self, timeout: Duration) -> io::Result<String> {
         {
             let mut b = lock(&self.shared.buffers);
             if let Some(line) = b.lines.pop_front() {
@@ -377,13 +373,13 @@ impl Elm {
             }
         }
         let timeout = if self.timeout > 0 {
-            self.timeout * 4 * self.multiplier + 200
+            millis(self.timeout * 4 * self.multiplier + 200)
         } else {
             timeout
         };
         self.shared
             .log
-            .ifh(|| format!("ELM receive timeout: {timeout}"));
+            .ifh(|| format!("ELM receive timeout: {}", timeout.as_millis()));
         self.shared.receiving.store(true, SeqCst);
         let r = self.read_full_answer(timeout);
         self.shared.receiving.store(false, SeqCst);
@@ -406,14 +402,14 @@ impl Elm {
         line
     }
 
-    fn read_full_answer(&mut self, timeout: i32) -> io::Result<String> {
+    fn read_full_answer(&mut self, timeout: Duration) -> io::Result<String> {
         let mut data = Vec::new();
         let mut chars = String::new();
         let mut start = Instant::now();
         loop {
             while self.stream.available()? {
                 let mut b = [0; 100];
-                let n = self.stream.read(&mut b, 2000)?;
+                let n = self.stream.read(&mut b, DATA_TIMEOUT)?;
                 let b = &b[..n];
                 if b.is_empty() {
                     continue;
@@ -455,7 +451,7 @@ impl Elm {
                 self.log("ELM transmit cancelled");
                 return Ok(String::new());
             }
-            if expired(start, timeout) {
+            if start.elapsed() > timeout {
                 self.data_mode = false;
                 self.log("ELM rec timeout");
                 return Ok(String::new());
@@ -544,7 +540,7 @@ impl Elm {
     }
 
     /// `Elm327ReceiveCanTelegram`
-    fn receive_can(&mut self, timeout: i32) -> Option<Frame> {
+    fn receive_can(&mut self, timeout: Duration) -> Option<Frame> {
         if !self.data_mode {
             return None;
         }
@@ -901,7 +897,7 @@ impl Elm {
                 self.send_standard();
             }
             self.receive();
-            self.shared.request.wait(10);
+            self.shared.request.wait(Duration::from_millis(10));
         }
         self
     }
@@ -1053,7 +1049,7 @@ impl Adapter for ElmWifi {
     fn set_config(&mut self, c: LineConfig) -> bool {
         self.elm.is_some() && c == LineConfig::new(LineProtocol::Uart, 115200, false)
     }
-    fn set_interbyte_time(&mut self, _time: i32) {}
+    fn set_interbyte_time(&mut self, _time: Duration) {}
     fn set_can_ids(&mut self, _tx: i32, _rx: i32, _flags: u8) {}
 
     fn purge(&mut self) -> bool {
@@ -1088,7 +1084,7 @@ impl Adapter for ElmWifi {
 
     fn receive(&mut self, data: &mut [u8], t: Timeouts, _log: bool) -> bool {
         let Some(e) = &self.elm else { return false };
-        let timeout = t.first.wrapping_add(READ_TIMEOUT_OFFSET);
+        let timeout = t.first + READ_TIMEOUT_OFFSET;
         *lock(&e.shared.started) = Instant::now();
         loop {
             {
@@ -1103,15 +1099,15 @@ impl Adapter for ElmWifi {
             }
             if e.busy() {
                 *lock(&e.shared.started) = Instant::now();
-            } else if expired(*lock(&e.shared.started), timeout) {
+            } else if lock(&e.shared.started).elapsed() > timeout {
                 self.log.text("*** Receive timeout");
                 return false;
             }
-            e.shared.response.wait(timeout.max(0) as u64);
+            e.shared.response.wait(timeout);
         }
     }
 
-    fn send_pulse(&mut self, _: u64, _: i32, _: i32, _: bool, _: bool, _: i32) -> bool {
+    fn send_pulse(&mut self, _: u64, _: i32, _: i32, _: bool, _: bool, _: Duration) -> bool {
         false
     }
     fn has_auto_baud_rate(&self) -> bool {

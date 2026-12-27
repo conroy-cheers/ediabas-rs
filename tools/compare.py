@@ -55,6 +55,10 @@ def kind(text, hidden=True):
     return text
 
 
+# there are no negative times in the port
+NEGATIVE = re.compile(r"((?:UDS P2|P2Ext)=)-\d+")
+
+
 def kinds(lines):
     """Lines of a trace with the kind of the errors.  The original writes several lines for one."""
     out = []
@@ -70,7 +74,7 @@ def kinds(lines):
         if m:
             head, error = m.groups()
         else:
-            out.append(l)
+            out.append(NEGATIVE.sub(r"\g<1>0", l))
     return out + ([head + kind(error, False)] if error is not None else [])
 
 

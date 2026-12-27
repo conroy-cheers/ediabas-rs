@@ -5,8 +5,9 @@ use super::line::{
     sleep_ms, wait_until, Line, LineConfig, LineProtocol, Timeouts, BAUD_AUTO, CAN_BUS_CHECK,
     CAN_DISCONNECT,
 };
-use super::obd::{Kind, Obd, Params, Protocol};
-use super::IFH;
+use super::obd::{Kind, Obd};
+use super::params::{KeepAlive, Parameters, Protocol, Retry, Transport};
+use super::{millis, IFH};
 use crate::dotnet::ends_with_ignore_case;
 use crate::error::ErrorCode;
 use crate::log::{Log, LogLevel};
@@ -15,17 +16,17 @@ use std::sync::atomic::{
     AtomicBool, AtomicI16, AtomicI32, AtomicU32, AtomicUsize, Ordering::SeqCst,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub(crate) const TRANS_BUFFER_SIZE: usize = 0x800;
 pub(crate) const ISO_TP_RESPONSE_OFFSET: usize = 18;
-const ECHO_TIMEOUT: i32 = 100;
-const KWP1281_BYTE_TIMEOUT: i32 = 55;
-const KWP1281_STATUS_TIMEOUT: i32 = 1000;
-const KWP1281_ERROR_DELAY: i64 = 150;
+const ECHO_TIMEOUT: Duration = Duration::from_millis(100);
+const KWP1281_BYTE_TIMEOUT: Duration = Duration::from_millis(55);
+const KWP1281_STATUS_TIMEOUT: Duration = Duration::from_millis(1000);
+const KWP1281_ERROR_DELAY: Duration = Duration::from_millis(150);
 const KWP1281_ERROR_RETRIES: i32 = 3;
-const KWP1281_INIT_DELAY: i64 = 2600;
+const KWP1281_INIT_DELAY: Duration = Duration::from_millis(2600);
 pub(crate) const KWP1281_INIT_LONG_DELAY: i32 = 2600;
 const KWP1281_INIT_SHORT_DELAY: i32 = 1500;
 const KWP1281_END_OUTPUT: u8 = 0x06;
@@ -82,7 +83,7 @@ pub(crate) struct Shared {
 
 /// Parameters owned by the job thread
 pub(crate) struct Settings {
-    pub p: Params,
+    pub p: Parameters,
     pub edic: Edic,
     /// `RetryComm`
     pub retries: bool,
@@ -238,36 +239,12 @@ enum KwpMode {
     Kwp1281,
 }
 
-/// A telegram in a buffer of fixed size, as the original keeps them (with old data behind the end)
-#[derive(Clone, Debug)]
-pub(crate) struct Tel {
-    pub buf: Vec<u8>,
-    pub len: usize,
-}
-
-impl Default for Tel {
-    fn default() -> Self {
-        Tel {
-            buf: vec![0; TRANS_BUFFER_SIZE],
-            len: 0,
-        }
-    }
-}
-
-impl Tel {
-    pub fn new(data: &[u32]) -> Self {
-        let mut t = Tel {
-            len: data.len(),
-            ..Default::default()
-        };
-        for (b, v) in t.buf.iter_mut().zip(data) {
-            *b = *v as u8;
-        }
-        t
-    }
-    pub fn data(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
+/// Copy with zeros behind the end: the length in a telegram can be larger than the telegram, and the
+/// checksum needs space.
+fn padded(telegram: &[u8]) -> Vec<u8> {
+    let mut b = telegram.to_vec();
+    b.resize(TRANS_BUFFER_SIZE, 0);
+    b
 }
 
 /// EDIC state that survives a change of the communication parameters (`ParEdicXxx`)
@@ -278,13 +255,9 @@ pub(crate) struct Edic {
     pub wake: u8,
     pub tester_can: u16,
     pub ecu_can: u16,
-    pub w1: i32,
-    pub w2: i32,
-    pub w3: i32,
-    pub w4a: i32,
-    pub w4: i32,
-    pub tester_present_time: i32,
-    pub tester_present: Tel,
+    /// W1 to W3, W4a, W4, W5 of ISO 14230
+    pub w: [Duration; 6],
+    pub keep_alive: KeepAlive,
 }
 
 /// Protocol state.  It belongs to the communication thread while that runs.
@@ -294,7 +267,7 @@ pub(crate) struct Comm {
     pub shared: Arc<Shared>,
     pub line: Line,
     set: Obd,
-    pub p: Params,
+    pub p: Parameters,
     pub edic: Edic,
     /// `RetryComm`
     pub retries: bool,
@@ -311,7 +284,7 @@ pub(crate) struct Comm {
     rec_frequent_len: usize,
     kwp: Vec<u8>,
     kwp_block: Vec<u8>,
-    nr78: BTreeMap<u8, i32>,
+    nr78: BTreeMap<u8, u32>,
     kwp_mode: KwpMode,
     kwp1281_auto: bool,
     /// `None` is `DateTime.MinValue`: long ago
@@ -322,8 +295,8 @@ pub(crate) struct Comm {
     last_cmd: u8,
 }
 
-fn younger(t: Option<Instant>, ms: i64) -> bool {
-    t.is_some_and(|t| ms > 0 && t.elapsed() < Duration::from_millis(ms as u64))
+fn younger(t: Option<Instant>, age: Duration) -> bool {
+    t.is_some_and(|t| t.elapsed() < age)
 }
 
 fn now() -> Option<Instant> {
@@ -344,8 +317,11 @@ fn checksum_xor(b: &[u8]) -> u8 {
     b.iter().fold(0, |s, v| s ^ v)
 }
 
-fn both(ms: i32) -> Timeouts {
-    Timeouts { first: ms, end: ms }
+fn both(time: Duration) -> Timeouts {
+    Timeouts {
+        first: time,
+        end: time,
+    }
 }
 
 /// `(byte)~value`
@@ -361,7 +337,7 @@ impl Comm {
             shared: Arc::default(),
             line: Line::default(),
             set,
-            p: Params::default(),
+            p: Parameters::default(),
             edic: Edic::default(),
             retries: true,
             sgbd_name: String::new(),
@@ -536,14 +512,22 @@ impl Comm {
         use Protocol::*;
         matches!(
             self.p.protocol,
-            Some(Kwp1281 | Concept3 | Kwp2000 | Kwp2000Bmw | IsoTp)
+            Some(
+                Kwp1281 { .. }
+                    | Concept3 { .. }
+                    | Kwp2000Bmw { .. }
+                    | Edic(Transport::KLine | Transport::IsoTp)
+            )
         )
     }
 
     /// `ParFrequentFunc != null`
     fn has_frequent(&self) -> bool {
         use Protocol::*;
-        matches!(self.p.protocol, Some(Ds2 | Concept3 | Kwp2000 | Kwp2000Bmw))
+        matches!(
+            self.p.protocol,
+            Some(Ds2 | Concept3 { .. } | Kwp2000Bmw { .. } | Edic(Transport::KLine))
+        )
     }
 
     /// `ObdTrans`
@@ -581,30 +565,34 @@ impl Comm {
     }
 
     fn trans_protocol(&mut self, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
-        match self.p.protocol {
-            None => Err(IFH(6)),
-            Some(Protocol::Ds2) => self.trans_ds2(send, len, rec),
-            Some(Protocol::Kwp1281) => self.trans_kwp1281(send, len, rec),
-            Some(Protocol::Concept3) => self.trans_concept3(rec),
-            Some(Protocol::Kwp2000) => self.trans_kwp2000(send, len, rec),
-            Some(Protocol::Kwp2000Bmw) => self.trans_kwp2000_bmw(send, len, rec),
-            Some(Protocol::Kwp2000S) => self.trans_kwp2000s(send, len, rec),
-            Some(Protocol::BmwFast) => self.kwp2000_telegram(send, len, rec, true),
-            Some(Protocol::Tp16) => self.fail("*** TP1.6 unsupported", 11),
-            Some(Protocol::Tp20) => self.trans_tp20(send, len, rec),
-            Some(Protocol::IsoTp) => self.trans_iso_tp(Some(send), len, rec, true),
-            Some(Protocol::Unsupported) => self.fail("*** Interface unsupported", 11),
+        let Some(protocol) = self.p.protocol.clone() else {
+            return Err(IFH(6));
+        };
+        match protocol {
+            Protocol::Ds2 => self.trans_ds2(send, len, rec),
+            Protocol::Kwp1281 { wake } => self.trans_kwp1281(wake, send, len, rec),
+            Protocol::Concept3 { wake } => self.trans_concept3(wake, rec),
+            Protocol::Kwp2000Bmw { start, .. } => self.trans_kwp2000_bmw(&start, send, len, rec),
+            Protocol::Kwp2000S => self.trans_kwp2000s(send, len, rec),
+            Protocol::BmwFast => self.kwp2000_telegram(send, len, rec, true),
+            Protocol::Edic(transport) => match transport {
+                Transport::KLine => self.trans_kwp2000(send, len, rec),
+                Transport::Tp16 => self.fail("*** TP1.6 unsupported", 11),
+                Transport::Tp20 => self.trans_tp20(send, len, rec),
+                Transport::IsoTp => self.trans_iso_tp(Some(send), len, rec, true),
+                Transport::Unsupported => self.fail("*** Interface unsupported", 11),
+            },
         }
     }
 
     /// `ObdIdleTrans`
     fn idle_trans(&mut self) -> Step {
-        match self.p.protocol {
-            Some(Protocol::Kwp1281) => self.idle_kwp1281(),
-            Some(Protocol::Concept3) => self.idle_concept3(),
-            Some(Protocol::Kwp2000) => self.idle_kwp2000(),
-            Some(Protocol::Kwp2000Bmw) => self.idle_kwp2000_bmw(),
-            Some(Protocol::IsoTp) => self.idle_iso_tp(),
+        match self.p.protocol.clone() {
+            Some(Protocol::Kwp1281 { .. }) => self.idle_kwp1281(),
+            Some(Protocol::Concept3 { .. }) => self.idle_concept3(),
+            Some(Protocol::Kwp2000Bmw { keep_alive, .. }) => self.idle_kwp2000_bmw(&keep_alive),
+            Some(Protocol::Edic(Transport::KLine)) => self.idle_kwp2000(),
+            Some(Protocol::Edic(Transport::IsoTp)) => self.idle_iso_tp(),
             _ => Err(IFH(14)),
         }
     }
@@ -614,7 +602,7 @@ impl Comm {
         let len = self.shared.frequent();
         let needs_connection = matches!(
             self.p.protocol,
-            Some(Protocol::Concept3 | Protocol::Kwp2000)
+            Some(Protocol::Concept3 { .. } | Protocol::Edic(Transport::KLine))
         );
         if !self.has_frequent() {
             return Err(IFH(14));
@@ -624,10 +612,12 @@ impl Comm {
         }
         let mut send = std::mem::take(&mut self.send_frequent);
         let mut rec = std::mem::take(&mut self.rec_frequent);
-        let r = match self.p.protocol {
+        let r = match self.p.protocol.clone() {
             Some(Protocol::Ds2) => self.trans_ds2(&mut send, len, &mut rec),
-            Some(Protocol::Concept3) => self.trans_concept3(&mut rec),
-            Some(Protocol::Kwp2000Bmw) => self.trans_kwp2000_bmw(&mut send, len, &mut rec),
+            Some(Protocol::Concept3 { wake }) => self.trans_concept3(wake, &mut rec),
+            Some(Protocol::Kwp2000Bmw { start, .. }) => {
+                self.trans_kwp2000_bmw(&start, &mut send, len, &mut rec)
+            }
             _ => {
                 let r = match self.kwp_mode {
                     KwpMode::Kwp2000 => self.kwp2000_telegram(&mut send, len, &mut rec, false),
@@ -648,18 +638,20 @@ impl Comm {
     /// `ObdFinishTrans`
     fn finish_trans(&mut self) {
         match self.p.protocol {
-            Some(Protocol::Kwp1281) => self.finish_kwp1281(),
-            Some(Protocol::Concept3) => drop(self.finish_concept3()),
-            Some(Protocol::Kwp2000) if self.shared.connected() => match self.kwp_mode {
-                KwpMode::Kwp2000 => {
-                    let mut tel = [0x81, self.edic.ecu, self.edic.tester, 0x82, 0x00];
-                    let _ = self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel, 4, rec, false));
-                    self.shared.set_connected(false);
+            Some(Protocol::Kwp1281 { .. }) => self.finish_kwp1281(),
+            Some(Protocol::Concept3 { .. }) => drop(self.finish_concept3()),
+            Some(Protocol::Edic(Transport::KLine)) if self.shared.connected() => {
+                match self.kwp_mode {
+                    KwpMode::Kwp2000 => {
+                        let mut tel = [0x81, self.edic.ecu, self.edic.tester, 0x82, 0x00];
+                        let _ = self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel, 4, rec, false));
+                        self.shared.set_connected(false);
+                    }
+                    KwpMode::Kwp1281 => self.finish_kwp1281(),
+                    KwpMode::Undefined => {}
                 }
-                KwpMode::Kwp1281 => self.finish_kwp1281(),
-                KwpMode::Undefined => {}
-            },
-            Some(Protocol::Tp20) => {
+            }
+            Some(Protocol::Edic(Transport::Tp20)) => {
                 // disconnect command
                 let mut tel = [0x01, self.edic.wake, self.edic.tester, 0x01, 0x00];
                 let _ = self.with_kwp(|c, rec| c.tp20_telegram(&mut tel, 4, rec));
@@ -686,7 +678,7 @@ impl Comm {
         }
     }
 
-    fn set_adapter_interbyte_time(&mut self, time: i32) {
+    fn set_adapter_interbyte_time(&mut self, time: Duration) {
         if let Line::Adapter(a) = &mut self.line {
             a.set_interbyte_time(time);
         }
@@ -698,7 +690,7 @@ impl Comm {
     }
 
     /// `SendData` with a pause between the bytes
-    fn send_data(&mut self, data: &[u8], set_dtr: bool, interbyte: i32) -> bool {
+    fn send_data(&mut self, data: &[u8], set_dtr: bool, interbyte: Duration) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -706,7 +698,7 @@ impl Comm {
         let Line::Serial(s) = &mut self.line else {
             return self.send(data, set_dtr, false);
         };
-        if interbyte <= 0 {
+        if interbyte.is_zero() {
             return self.send(data, set_dtr, false);
         }
         if s.discard().is_err() {
@@ -715,8 +707,8 @@ impl Comm {
         if set_dtr && !self.set_dtr(true) {
             return false;
         }
-        let time = Duration::try_from_secs_f64((interbyte as f64 + self.byte_time()) / 1000.0)
-            .unwrap_or_default();
+        let time =
+            interbyte + Duration::try_from_secs_f64(self.byte_time() / 1000.0).unwrap_or_default();
         for (i, b) in data.iter().enumerate() {
             let start = Instant::now();
             if !self.send(&[*b], set_dtr && i + 1 == data.len(), true) {
@@ -768,11 +760,7 @@ impl Comm {
         let Ok(len @ 1..) = usize::try_from(len) else {
             return true;
         };
-        let add = self.set.add_receive_timeout.as_millis() as i32;
-        let t = Timeouts {
-            first: t.first.wrapping_add(add),
-            end: t.end.wrapping_add(add),
-        };
+        let t = t.plus(self.set.add_receive_timeout);
         match &mut self.line {
             Line::Adapter(a) => match buf.get_mut(offset..offset + len) {
                 Some(b) => a.receive(b, t, log),
@@ -816,7 +804,7 @@ impl Comm {
         match &mut self.line {
             Line::Adapter(a) => {
                 a.purge();
-                a.send_pulse(0x02, 2, 25, set_dtr, false, 0)
+                a.send_pulse(0x02, 2, 25, set_dtr, false, Duration::ZERO)
             }
             Line::Serial(s) => {
                 let mut pulse = || {
@@ -845,7 +833,7 @@ impl Comm {
         value: u8,
         set_dtr: bool,
         both_lines: bool,
-        key_delay: i32,
+        key_delay: Duration,
     ) -> bool {
         match &mut self.line {
             Line::Adapter(a) => {
@@ -869,7 +857,7 @@ impl Comm {
                         wait_until(start + Duration::from_millis(200 * (i as u64 + 1)));
                     }
                     s.set_break(false)?;
-                    sleep_ms(200);
+                    sleep(Duration::from_millis(200));
                     Ok::<_, serialport::Error>(())
                 };
                 bits().is_ok()
@@ -906,7 +894,7 @@ impl Comm {
                 }
                 self.nr78.insert(addr, 0);
             }
-            Some(n) if n <= self.p.retry_nr78 => {
+            Some(n) if n <= self.p.timing.pending.count => {
                 if log {
                     self.log.ifh(|| format!("NR78({addr:02X}) count={n}"));
                 }
@@ -927,20 +915,20 @@ impl Comm {
     }
 
     fn wait_regeneration(&self) {
-        while younger(self.last_response, self.p.regen_time as i64) {
-            sleep_ms(1);
+        while younger(self.last_response, self.p.timing.regeneration) {
+            sleep(Duration::from_millis(1));
         }
     }
 
     fn response_timeout(&self) -> Timeouts {
         let first = if self.nr78.is_empty() {
-            self.p.timeout_std
+            self.p.timing.answer
         } else {
-            self.p.timeout_nr78
+            self.p.timing.pending.time
         };
         Timeouts {
             first,
-            end: self.p.timeout_tel_end,
+            end: self.p.timing.end,
         }
     }
 
@@ -951,7 +939,7 @@ impl Comm {
         }
         self.wait_regeneration();
         self.last_comm = now();
-        if !self.send_data(send, self.p.send_set_dtr, self.p.interbyte_time) {
+        if !self.send_data(send, self.p.send_dtr, self.p.timing.interbyte) {
             self.text_if(log, "*** Sending failed");
             return Err(IFH(3));
         }
@@ -962,7 +950,7 @@ impl Comm {
         let all = rec.len() as i64;
         let t = Timeouts {
             first: ECHO_TIMEOUT,
-            end: self.p.timeout_tel_end,
+            end: self.p.timing.end,
         };
         if !self.receive(rec, 0, len as i64, t, false) {
             self.text_if(log, "*** No echo received");
@@ -975,8 +963,8 @@ impl Comm {
         if rec[..len] != *send {
             self.text_if(log, "*** Echo incorrect");
             let t = Timeouts {
-                first: self.p.timeout_std,
-                end: self.p.timeout_tel_end,
+                first: self.p.timing.answer,
+                end: self.p.timing.end,
             };
             self.receive(rec, 0, all, t, log);
             return Err(IFH(3));
@@ -998,7 +986,7 @@ impl Comm {
             if len > 0 {
                 self.nr78.clear();
                 let n = tel_len(send);
-                if !self.p.checksum_by_user {
+                if self.p.checksum.append {
                     send[n] = checksum_sum(&send[..n]);
                 }
                 self.send_with_echo(&send[..=n], rec, log)?;
@@ -1042,7 +1030,7 @@ impl Comm {
                 if log {
                     self.log.data(&rec[..=n], "Resp");
                 }
-                if !self.p.checksum_no_check && checksum_sum(&rec[..n]) != rec[n] {
+                if self.p.checksum.verify && checksum_sum(&rec[..n]) != rec[n] {
                     self.text_if(log, "*** Checksum incorrect");
                     self.receive(rec, 0, all, t, log);
                     return Err(IFH(9));
@@ -1053,18 +1041,18 @@ impl Comm {
                 };
                 let negative = data_len == 3 && rec[start] == 0x7F;
                 if negative {
-                    let (time, retries) = match rec[start + 2] {
-                        0x21 => (self.p.request_time_nr21, self.p.retry_nr21),
-                        0x23 => (self.p.request_time_nr23, self.p.retry_nr23),
-                        _ => (0, 0),
+                    let Retry { time, count } = match rec[start + 2] {
+                        0x21 => self.p.timing.busy,
+                        0x23 => self.p.timing.incomplete,
+                        _ => Retry::default(),
                     };
-                    if time > 0 && retries > 0 {
-                        if nr_count >= retries {
+                    if !time.is_zero() && count > 0 {
+                        if nr_count >= count {
                             self.text_if(log, "*** NR21/23 exceeded");
                             break;
                         }
                         self.text_if(log, "NR21/23 request");
-                        sleep_ms(time as i64);
+                        sleep(time);
                         nr_count += 1;
                         continue 'restart;
                     }
@@ -1100,10 +1088,10 @@ impl Comm {
     fn wake_up(
         &mut self,
         addr: u8,
-        interbyte: i32,
+        interbyte: Duration,
         dtr: bool,
         both_lines: bool,
-        key_delay: i32,
+        key_delay: Duration,
     ) -> Step {
         self.text("Establish connection");
         if matches!(self.line, Line::Adapter(_)) && self.has_auto_baud_rate() {
@@ -1156,7 +1144,7 @@ impl Comm {
         self.log.ifh(|| format!("Baud rate byte: {first:02X}"));
         if first == 0x55 {
             self.text("Baud rate 9.6k detected");
-            if self.p.protocol == Some(Protocol::Kwp2000) {
+            if self.p.transport() == Some(Transport::KLine) {
                 // the port keeps 9600 baud, but the key bytes contain this value
                 self.baud = 10400;
             }
@@ -1177,7 +1165,7 @@ impl Comm {
     fn answer_key_byte(&mut self) -> bool {
         self.kwp[0] = ones(self.kwp[1]);
         let b = [self.kwp[0]];
-        self.send(&b, self.p.send_set_dtr, false)
+        self.send(&b, self.p.send_dtr, false)
     }
 
     /// `TransKwp2000`: EDIC K-line with automatic detection of KWP2000 and KWP1281
@@ -1215,21 +1203,15 @@ impl Comm {
         let auto = if self.kwp1281_auto { "True" } else { "False" };
         self.log.ifh(|| format!("Kwp1281Auto: {auto}"));
         self.log.ifh(|| format!("Delay time: {delay}"));
-        while younger(self.last_comm, delay as i64) {
-            sleep_ms(10);
+        while younger(self.last_comm, millis(delay)) {
+            sleep(Duration::from_millis(10));
         }
-        let (dtr, w4a) = (self.p.send_set_dtr, self.edic.w4a);
-        self.wake_up(self.edic.wake, 2, dtr, true, w4a)?;
-        self.detect_baud_rate(both(self.edic.w1))?;
+        let dtr = self.p.send_dtr;
+        let [w1, w2, w3, w4a, _, _] = self.edic.w;
+        self.wake_up(self.edic.wake, Duration::from_millis(2), dtr, true, w4a)?;
+        self.detect_baud_rate(both(w1))?;
         self.last_comm = now();
-        if !self.receive_kwp(
-            0,
-            2,
-            Timeouts {
-                first: self.edic.w2,
-                end: self.edic.w3,
-            },
-        ) {
+        if !self.receive_kwp(0, 2, Timeouts { first: w2, end: w3 }) {
             return self.fail("*** No key bytes received", 9);
         }
         self.last_comm = now();
@@ -1254,7 +1236,7 @@ impl Comm {
             lo,
             hi,
         ];
-        sleep_ms(w4a as i64);
+        sleep(w4a);
         if !self.has_auto_baud_rate() && !self.answer_key_byte() {
             self.shared.set_connected(false);
             return self.fail("*** Sending key byte response failed", 3);
@@ -1281,7 +1263,7 @@ impl Comm {
     }
 
     fn init_kwp2000(&mut self, keys: &[u8]) -> Step {
-        if !self.receive_kwp(0, 1, both(self.edic.w4)) {
+        if !self.receive_kwp(0, 1, both(self.edic.w[4])) {
             return self.fail("*** No wake address received", 9);
         }
         let b = self.kwp[0];
@@ -1318,10 +1300,11 @@ impl Comm {
         }
         match self.kwp_mode {
             KwpMode::Kwp2000 => {
-                if younger(self.last_comm, self.edic.tester_present_time as i64) {
+                if younger(self.last_comm, self.edic.keep_alive.interval) {
                     return Ok(());
                 }
-                self.tester_present(true)?;
+                let telegram = self.edic.keep_alive.telegram.clone();
+                self.tester_present(&telegram)?;
                 self.last_comm = now();
                 Ok(())
             }
@@ -1331,30 +1314,16 @@ impl Comm {
     }
 
     /// Sends the tester present telegram; without an answer the connection is lost
-    fn tester_present(&mut self, edic: bool) -> Step {
-        let slot = |c: &mut Self| {
-            std::mem::take(if edic {
-                &mut c.edic.tester_present
-            } else {
-                &mut c.p.tester_present
-            })
-        };
-        let mut tel = slot(self);
-        let r = if tel.len > 0 {
-            self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel.buf, tel.len, rec, false))
-                .map(drop)
-        } else {
-            Ok(())
-        };
-        *if edic {
-            &mut self.edic.tester_present
-        } else {
-            &mut self.p.tester_present
-        } = tel;
+    fn tester_present(&mut self, telegram: &[u8]) -> Step {
+        if telegram.is_empty() {
+            return Ok(());
+        }
+        let mut tel = padded(telegram);
+        let r = self.with_kwp(|c, rec| c.kwp2000_telegram(&mut tel, telegram.len(), rec, false));
         if r.is_err() {
             self.shared.set_connected(false);
         }
-        r
+        r.map(drop)
     }
 
     // ---- TP2.0 -------------------------------------------------------------------------------
@@ -1456,18 +1425,16 @@ impl Comm {
         rec: &mut [u8],
         log: bool,
     ) -> Outcome {
-        let mut present = std::mem::take(&mut self.edic.tester_present);
-        let r = match send {
+        let mut present = self.edic.keep_alive.telegram.clone();
+        match send {
             Some(s) if len > 0 => self.iso_tp_telegram(s, len, len, 0, rec, log),
             // connect check command
-            _ if present.len > 0 => {
-                let n = present.len;
-                self.iso_tp_telegram(&mut present.buf, n, len, CAN_BUS_CHECK, rec, log)
+            _ if !present.is_empty() => {
+                let n = present.len();
+                self.iso_tp_telegram(&mut present, n, len, CAN_BUS_CHECK, rec, log)
             }
             _ => Ok(0),
-        };
-        self.edic.tester_present = present;
-        r
+        }
     }
 
     /// `given`: `sendDataLength`, 0 for the check telegram
@@ -1510,13 +1477,13 @@ impl Comm {
             self.log.data(&send[..len], "Send");
         }
         self.last_comm = now();
-        if data_present && !self.send_data(&send[..len], false, 0) {
+        if data_present && !self.send_data(&send[..len], false, Duration::ZERO) {
             self.text_if(log, "*** Sending failed");
             return Err(IFH(3));
         }
-        let end = self.p.timeout_tel_end;
-        let mut first = self.p.timeout_std;
-        for _ in 0..self.p.retry_nr78 {
+        let end = self.p.timing.end;
+        let mut first = self.p.timing.answer;
+        for _ in 0..self.p.timing.pending.count {
             if !self.receive(rec, 0, 3, Timeouts { first, end }, false) {
                 if !data_present {
                     self.text_if(log, "*** No data received");
@@ -1542,7 +1509,7 @@ impl Comm {
             if checksum_sum(&tel[..n + 3]) != tel[n + 3] {
                 self.text_if(log, "*** Checksum incorrect");
                 let t = Timeouts {
-                    first: self.p.timeout_std,
+                    first: self.p.timing.answer,
                     end,
                 };
                 let all = rec.len() as i64;
@@ -1580,7 +1547,7 @@ impl Comm {
             }
             if n >= 3 && tel[3] == 0x7F && tel[4] == send[0] && tel[5] == 0x78 {
                 self.text("NR78");
-                first = self.p.timeout_nr78;
+                first = self.p.timing.pending.time;
                 continue;
             }
             if given >= 2 && send[0] == 0x10 && n >= 6 && tel[3] == 0x50 {
@@ -1606,7 +1573,7 @@ impl Comm {
     }
 
     fn idle_iso_tp(&mut self) -> Step {
-        if younger(self.last_comm, self.edic.tester_present_time as i64) {
+        if younger(self.last_comm, self.edic.keep_alive.interval) {
             return Ok(());
         }
         let r = self.with_kwp(|c, rec| c.trans_iso_tp(None, 0, rec, false));
@@ -1616,19 +1583,23 @@ impl Comm {
 
     // ---- KWP2000 BMW, KWP2000*, DS2 ----------------------------------------------------------
 
-    fn trans_kwp2000_bmw(&mut self, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
+    fn trans_kwp2000_bmw(
+        &mut self,
+        start: &[u8],
+        send: &mut [u8],
+        len: usize,
+        rec: &mut [u8],
+    ) -> Outcome {
         if !self.shared.connected() {
-            while younger(self.last_comm, self.p.timeout_std as i64) {
-                sleep_ms(10);
+            while younger(self.last_comm, self.p.timing.answer) {
+                sleep(Duration::from_millis(10));
             }
-            if self.p.start_comm.len > 0 {
-                if !self.send_fast_init(self.p.send_set_dtr) {
+            if !start.is_empty() {
+                if !self.send_fast_init(self.p.send_dtr) {
                     return self.fail("*** Sending wake fast init failed", 3);
                 }
                 self.last_comm = now();
-                let mut tel = std::mem::take(&mut self.p.start_comm);
-                let r = self.kwp2000_telegram(&mut tel.buf, tel.len, rec, true);
-                self.p.start_comm = tel;
+                let r = self.kwp2000_telegram(&mut padded(start), start.len(), rec, true);
                 if r.is_err() {
                     self.text("*** Sending start communication failed");
                     return r;
@@ -1645,14 +1616,14 @@ impl Comm {
         r
     }
 
-    fn idle_kwp2000_bmw(&mut self) -> Step {
+    fn idle_kwp2000_bmw(&mut self, keep_alive: &KeepAlive) -> Step {
         if !self.shared.connected() {
             return Err(IFH(9));
         }
-        if younger(self.last_comm, self.p.tester_present_time as i64) {
+        if younger(self.last_comm, keep_alive.interval) {
             return Ok(());
         }
-        self.tester_present(false)?;
+        self.tester_present(&keep_alive.telegram)?;
         self.last_comm = now();
         Ok(())
     }
@@ -1661,7 +1632,7 @@ impl Comm {
         if len > 0 {
             self.nr78.clear();
             let n = send[3] as usize + 4;
-            if !self.p.checksum_by_user {
+            if self.p.checksum.append {
                 send[n] = checksum_xor(&send[..n]);
             }
             self.send_with_echo(&send[..=n], rec, true)?;
@@ -1677,7 +1648,7 @@ impl Comm {
                 return self.fail(&format!("*** No tail received: Length={n}"), 9);
             }
             self.log.data(&rec[..=n], "Resp");
-            if !self.p.checksum_no_check && checksum_xor(&rec[..n]) != rec[n] {
+            if self.p.checksum.verify && checksum_xor(&rec[..n]) != rec[n] {
                 self.text("*** Checksum incorrect");
                 let all = rec.len() as i64;
                 self.receive(rec, 0, all, t, true);
@@ -1700,7 +1671,7 @@ impl Comm {
     fn trans_ds2(&mut self, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
         if len > 0 {
             let mut n = len;
-            if !self.p.checksum_by_user {
+            if self.p.checksum.append {
                 send[n] = checksum_xor(&send[..n]);
                 n += 1;
             }
@@ -1716,8 +1687,8 @@ impl Comm {
             return self.fail("*** Header length zero", 41);
         }
         let t = Timeouts {
-            first: self.p.timeout_std,
-            end: self.p.timeout_tel_end,
+            first: self.p.timing.answer,
+            end: self.p.timing.end,
         };
         if !self.receive(rec, 0, head as i64, t, false) {
             return self.fail("*** No header received", 9);
@@ -1743,7 +1714,7 @@ impl Comm {
         }
         let n = n as usize;
         self.log.data(&rec[..n], "Resp");
-        if !self.p.checksum_no_check && checksum_xor(&rec[..n - 1]) != rec[n - 1] {
+        if self.p.checksum.verify && checksum_xor(&rec[..n - 1]) != rec[n - 1] {
             self.text("*** Checksum incorrect");
             let all = rec.len() as i64;
             self.receive(rec, 0, all, t, true);
@@ -1755,7 +1726,7 @@ impl Comm {
 
     // ---- KWP1281 -----------------------------------------------------------------------------
 
-    fn trans_kwp1281(&mut self, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
+    fn trans_kwp1281(&mut self, wake: u8, send: &mut [u8], len: usize, rec: &mut [u8]) -> Outcome {
         if len > self.kwp.len() {
             return self.fail("*** Invalid send data length", 41);
         }
@@ -1764,20 +1735,20 @@ impl Comm {
             self.send_nack = false;
             self.set_key_bytes(Vec::new());
             while younger(self.last_comm, KWP1281_INIT_DELAY) {
-                sleep_ms(10);
+                sleep(Duration::from_millis(10));
             }
             // without DTR and only on the L-line
-            self.wake_up_lline(LineProtocol::Kwp)?;
-            self.detect_baud_rate(both(self.p.timeout_std))?;
+            self.wake_up_lline(wake, LineProtocol::Kwp)?;
+            self.detect_baud_rate(both(self.p.timing.answer))?;
             self.last_comm = now();
-            if !self.receive_kwp(0, 2, both(500)) {
+            if !self.receive_kwp(0, 2, both(Duration::from_millis(500))) {
                 return self.fail("*** No key bytes received", 9);
             }
             let (k0, k1) = (self.kwp[0], self.kwp[1]);
             let mut k = vec![k0 & 0x7F, k1 & 0x7F, 0x09, 0x03];
             self.last_comm = now();
             self.log.ifh(|| format!("Key bytes: {k0:02X} {k1:02X}"));
-            sleep_ms(40);
+            sleep(Duration::from_millis(40));
             if !self.has_auto_baud_rate() && !self.answer_key_byte() {
                 return self.fail("*** Sending key byte response failed", 3);
             }
@@ -1791,22 +1762,22 @@ impl Comm {
     }
 
     /// Wake-up of the ADS concepts 2 and 3
-    fn wake_up_lline(&mut self, protocol: LineProtocol) -> Step {
-        let addr = self.p.wake_address;
+    fn wake_up_lline(&mut self, addr: u8, protocol: LineProtocol) -> Step {
+        let key_delay = Duration::from_millis(10);
         if protocol == LineProtocol::Kwp {
-            return self.wake_up(addr, 0, false, false, 10);
+            return self.wake_up(addr, Duration::ZERO, false, false, key_delay);
         }
         self.text("Establish connection");
         if !self.configure(protocol, 9600, false) {
             return self.fail("*** Set baud rate failed", 41);
         }
-        self.set_adapter_interbyte_time(0);
+        self.set_adapter_interbyte_time(Duration::ZERO);
         (self.baud, self.even_parity) = (9600, false);
         if !self.set_dtr(false) {
             return self.fail("*** Set DTR failed", 41);
         }
         self.last_comm = now();
-        let sent = self.send_wake_address(addr, false, false, 10);
+        let sent = self.send_wake_address(addr, false, false, key_delay);
         self.last_comm = now();
         if sent {
             Ok(())
@@ -1830,7 +1801,7 @@ impl Comm {
 
     /// Receives a block into `Kwp1281Buffer`
     fn receive_numbered(&mut self, log: bool) -> Step {
-        let r = self.receive_block(log, 0);
+        let r = self.receive_block(log, Duration::ZERO);
         self.last_comm = now();
         if r.is_err() {
             self.shared.set_connected(false);
@@ -1845,7 +1816,7 @@ impl Comm {
         if !self.shared.connected() {
             return Err(IFH(9));
         }
-        if younger(self.last_comm, 500) {
+        if younger(self.last_comm, Duration::from_millis(500)) {
             return Ok(());
         }
         self.kwp[0] = 0x03;
@@ -1874,7 +1845,7 @@ impl Comm {
 
     fn init_kwp1281(&mut self, keys: &mut Vec<u8>) -> Step {
         self.block_counter = 1;
-        let r = self.receive_block(true, 50);
+        let r = self.receive_block(true, Duration::from_millis(50));
         self.last_comm = now();
         r?;
         self.last_cmd = self.kwp[2];
@@ -1943,7 +1914,7 @@ impl Comm {
                 self.kwp[0] = 0x03;
                 self.kwp[2] = KWP1281_ACK;
             }
-            sleep_ms(50);
+            sleep(Duration::from_millis(50));
             self.send_numbered(true)?;
             if data_valid && len == 3 && send[2] == KWP1281_END_OUTPUT {
                 self.text("Disconnect");
@@ -2012,13 +1983,13 @@ impl Comm {
             let n = *retries;
             self.log.ifh(|| format!("Retry: {n}"));
         }
-        sleep_ms(KWP1281_ERROR_DELAY);
+        sleep(KWP1281_ERROR_DELAY);
         Ok(false)
     }
 
-    fn receive_status(&mut self, ms: i32) -> bool {
+    fn receive_status(&mut self, time: Duration) -> bool {
         let mut b = std::mem::take(&mut self.kwp_block);
-        let r = self.receive(&mut b, 0, 1, both(ms), false);
+        let r = self.receive(&mut b, 0, 1, both(time), false);
         self.kwp_block = b;
         r
     }
@@ -2027,7 +1998,7 @@ impl Comm {
     fn send_block(&mut self, log: bool) -> Step {
         let mut retries = 0;
         let len = self.kwp[0] as usize;
-        let dtr = self.p.send_set_dtr;
+        let dtr = self.p.send_dtr;
         if log {
             self.log.data(&self.kwp[..len], "Send");
         }
@@ -2071,7 +2042,7 @@ impl Comm {
     }
 
     /// `ReceiveKwp1281Block` into `Kwp1281Buffer`
-    fn receive_block(&mut self, log: bool, add_start: i32) -> Step {
+    fn receive_block(&mut self, log: bool, add_start: Duration) -> Step {
         self.send_nack = false;
         if self.kwp1281_auto {
             let mut status = [0; 2];
@@ -2115,7 +2086,7 @@ impl Comm {
                 i += 1;
             }
         } else {
-            let dtr = self.p.send_set_dtr;
+            let dtr = self.p.send_dtr;
             'block: loop {
                 if !self.receive_kwp(0, 1, both(KWP1281_BYTE_TIMEOUT + add_start)) {
                     self.text_if(log, "*** No block length received");
@@ -2160,15 +2131,15 @@ impl Comm {
 
     // ---- concept 3 ---------------------------------------------------------------------------
 
-    fn trans_concept3(&mut self, rec: &mut [u8]) -> Outcome {
+    fn trans_concept3(&mut self, wake: u8, rec: &mut [u8]) -> Outcome {
         let mut keys = None;
         if !self.shared.connected() {
             self.set_key_bytes(Vec::new());
             while younger(self.last_comm, KWP1281_INIT_DELAY) {
-                sleep_ms(10);
+                sleep(Duration::from_millis(10));
             }
-            self.wake_up_lline(LineProtocol::Uart)?;
-            if !self.receive_kwp(0, 1, both(self.p.timeout_std)) {
+            self.wake_up_lline(wake, LineProtocol::Uart)?;
+            if !self.receive_kwp(0, 1, both(self.p.timing.answer)) {
                 return self.fail("*** No wake response", 9);
             }
             let b = self.kwp[0];
@@ -2179,7 +2150,7 @@ impl Comm {
             self.text("Baud rate 9.6k detected");
             self.shared.set_connected(true);
             self.last_comm = now();
-            if !self.receive_kwp(0, 3, both(200)) {
+            if !self.receive_kwp(0, 3, both(Duration::from_millis(200))) {
                 return self.abort_concept3("*** No key bytes received", 9);
             }
             let [a, b, c] = [self.kwp[0], self.kwp[1], self.kwp[2]];
@@ -2222,7 +2193,7 @@ impl Comm {
 
     /// Receives a data block into `Kwp1281Buffer`: length, or number of bytes and message
     fn receive_concept3(&mut self) -> Result<usize, (usize, &'static str)> {
-        if !self.receive_kwp(0, 1, both(self.p.timeout_std)) {
+        if !self.receive_kwp(0, 1, both(self.p.timing.answer)) {
             return Err((0, "*** No header byte"));
         }
         let expected = self.shared.answer_len(0);
@@ -2232,7 +2203,7 @@ impl Comm {
             if !self.has_precise_timeout() && expected > 0 && n as i32 >= expected {
                 break;
             }
-            if !self.receive_kwp(n, 1, both(20)) {
+            if !self.receive_kwp(n, 1, both(Duration::from_millis(20))) {
                 break;
             }
             n += 1;
@@ -2240,7 +2211,7 @@ impl Comm {
         if expected > 0 && n as i32 != expected {
             return Err((n, "*** Invalid response length"));
         }
-        if !self.p.checksum_no_check && checksum_xor(&self.kwp[..n - 1]) != self.kwp[n - 1] {
+        if self.p.checksum.verify && checksum_xor(&self.kwp[..n - 1]) != self.kwp[n - 1] {
             return Err((n, "*** Checksum incorrect"));
         }
         Ok(n)
@@ -2264,7 +2235,7 @@ impl Comm {
             return self.fail("*** Set baud rate failed", 41);
         }
         (self.baud, self.even_parity) = (10400, false);
-        sleep_ms(10);
+        sleep(Duration::from_millis(10));
         self.last_comm = now();
         self.kwp[0] = 0xFF;
         if !self.send(&[0xFF], false, false) {

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const READ_TIMEOUT_OFFSET: i32 = 1000;
+const READ_TIMEOUT_OFFSET: Duration = Duration::from_millis(1000);
 const VOLTAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const KWP1281_TIMEOUT: u8 = 60;
 const ESCAPE_XOR: u8 = 0x55;
@@ -45,8 +45,8 @@ pub(crate) trait Io: Default + Send {
     const PORT_ID: &'static str;
     const NAME: &'static str;
     /// `readTimeoutOffsetShort`
-    const SHORT_OFFSET: Option<i32>;
-    const ECHO_TIMEOUT: i32;
+    const SHORT_OFFSET: Option<Duration>;
+    const ECHO_TIMEOUT: Duration;
     const RECONNECT_ON_ECHO: bool;
 
     /// Opens the port; `None`: failed without a message.  The result tells if raw mode is requested.
@@ -108,20 +108,15 @@ impl NetStream {
         Ok(!self.data.is_empty())
     }
 
-    /// A single `Read` with a timeout in ms
-    pub fn read(&mut self, target: &mut [u8], ms: i32) -> io::Result<usize> {
+    /// A single `Read` with a timeout
+    pub fn read(&mut self, target: &mut [u8], time: Duration) -> io::Result<usize> {
         if self.available()? {
             let n = target.len().min(self.data.len());
             target[..n].copy_from_slice(&self.data[..n]);
             self.data.drain(..n);
             return Ok(n);
         }
-        let ms = u64::try_from(ms)
-            .ok()
-            .filter(|&t| t > 0)
-            .ok_or(ErrorKind::InvalidInput)?;
-        self.stream
-            .set_read_timeout(Some(Duration::from_millis(ms)))?;
+        self.stream.set_read_timeout(Some(time))?;
         self.stream.read(target)
     }
 
@@ -162,8 +157,8 @@ pub(crate) struct Wifi(Option<NetStream>);
 impl Io for Wifi {
     const PORT_ID: &'static str = "DEEPOBDWIFI";
     const NAME: &'static str = "WiFi";
-    const SHORT_OFFSET: Option<i32> = None;
-    const ECHO_TIMEOUT: i32 = 1000;
+    const SHORT_OFFSET: Option<Duration> = None;
+    const ECHO_TIMEOUT: Duration = Duration::from_millis(1000);
     const RECONNECT_ON_ECHO: bool = true;
 
     fn open(&mut self, port: &str, log: &Log) -> io::Result<Option<bool>> {
@@ -270,8 +265,8 @@ pub(crate) struct BluetoothPort {
 impl Io for BluetoothPort {
     const PORT_ID: &'static str = "BLUETOOTH";
     const NAME: &'static str = "Bluetooth";
-    const SHORT_OFFSET: Option<i32> = Some(100);
-    const ECHO_TIMEOUT: i32 = 500;
+    const SHORT_OFFSET: Option<Duration> = Some(Duration::from_millis(100));
+    const ECHO_TIMEOUT: Duration = Duration::from_millis(500);
     const RECONNECT_ON_ECHO: bool = false;
 
     fn open(&mut self, port: &str, log: &Log) -> io::Result<Option<bool>> {
@@ -351,7 +346,7 @@ pub(crate) struct CustomAdapter<T> {
     cur: LineConfig,
     /// The configuration that the adapter has got with a telegram
     active: LineConfig,
-    interbyte: i32,
+    interbyte: Duration,
     fast_init: bool,
     can: (i32, i32, u8),
     convert_baud: bool,
@@ -396,7 +391,7 @@ impl<T: Io> CustomAdapter<T> {
             raw: false,
             cur: LineConfig::new(LineProtocol::Uart, 0, false),
             active: LineConfig::new(LineProtocol::Uart, -1, false),
-            interbyte: 0,
+            interbyte: Duration::ZERO,
             fast_init: false,
             can: (-1, -1, 0),
             convert_baud: false,
@@ -570,7 +565,7 @@ impl<T: Io> CustomAdapter<T> {
                 self.log.data(&resp, "AdResp");
                 return Ok(Ok(resp));
             }
-            if start.elapsed() > Duration::from_millis(READ_TIMEOUT_OFFSET as u64) {
+            if start.elapsed() > READ_TIMEOUT_OFFSET {
                 self.log.data(&resp, "AdResp");
                 self.log.ifh(|| format!("{title}: Response timeout"));
                 return Ok(Err(resp));
@@ -810,8 +805,11 @@ impl<T: Io> CustomAdapter<T> {
         if !fast && !self.valid_baud() {
             return self.reject(NAME, format_args!("baud rate: {}", self.cur.baud));
         }
-        let Ok(mut interbyte) = u8::try_from(self.interbyte) else {
-            return self.reject(NAME, format_args!("inter byte time: {}", self.interbyte));
+        let Ok(mut interbyte) = u8::try_from(self.interbyte.as_millis()) else {
+            return self.reject(
+                NAME,
+                format_args!("inter byte time: {}", self.interbyte.as_millis()),
+            );
         };
         let mut flags = F1_NO_ECHO;
         if !fast {
@@ -843,7 +841,7 @@ impl<T: Io> CustomAdapter<T> {
         width: i32,
         set_dtr: bool,
         both: bool,
-        key_delay: i32,
+        key_delay: Duration,
     ) -> Option<Vec<u8>> {
         const NAME: &str = "CreatePulseTelegram";
         self.convert_baud = false;
@@ -873,8 +871,13 @@ impl<T: Io> CustomAdapter<T> {
         }
         let mut data = vec![width as u8, length as u8];
         data.extend_from_slice(&bits.to_le_bytes()[..(length as usize).div_ceil(8)]);
-        data.push(key_delay as u8);
-        Some(self.kline_telegram(self.cur.baud, flags, self.interbyte as u8, &data))
+        data.push(key_delay.as_millis() as u8);
+        Some(self.kline_telegram(
+            self.cur.baud,
+            flags,
+            self.interbyte.as_millis() as u8,
+            &data,
+        ))
     }
 
     /// `CreateCanTelegram`
@@ -1015,15 +1018,11 @@ impl<T: Io> CustomAdapter<T> {
             let recent = self
                 .last_comm
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
-            if self.cur.baud >= 3000 && recent && t.first < 100 {
+            if self.cur.baud >= 3000 && recent && t.first < Duration::from_millis(100) {
                 offset = short;
             }
         }
-        let t = Timeouts {
-            first: t.first.wrapping_add(offset),
-            end: t.end.wrapping_add(offset),
-        };
-        let r = self.try_receive(data, t, log);
+        let r = self.try_receive(data, t.plus(offset), log);
         self.guard(r)
     }
 
@@ -1033,7 +1032,7 @@ impl<T: Io> CustomAdapter<T> {
         if !self.raw && self.needs_settings() {
             self.log.text("InterfaceReceiveData, update settings");
             self.update_info(false);
-            let Some(tel) = self.pulse_telegram(0, 0, 0, false, false, 0) else {
+            let Some(tel) = self.pulse_telegram(0, 0, 0, false, false, Duration::ZERO) else {
                 return Ok(false);
             };
             self.write(&tel)?;
@@ -1115,7 +1114,7 @@ impl<T: Io> Adapter for CustomAdapter<T> {
         true
     }
 
-    fn set_interbyte_time(&mut self, time: i32) {
+    fn set_interbyte_time(&mut self, time: Duration) {
         self.interbyte = time;
     }
     fn set_can_ids(&mut self, tx: i32, rx: i32, flags: u8) {
@@ -1163,7 +1162,7 @@ impl<T: Io> Adapter for CustomAdapter<T> {
         width: i32,
         set_dtr: bool,
         both_lines: bool,
-        key_delay: i32,
+        key_delay: Duration,
     ) -> bool {
         if !self.io.is_open() && (T::RECONNECT_ON_ECHO || !self.reconnect) {
             self.log.text("*** Port closed");
