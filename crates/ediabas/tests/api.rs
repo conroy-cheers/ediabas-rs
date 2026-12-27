@@ -1,21 +1,28 @@
 //! The typed layer with a small SGBD and its simulation (`tools/make_fixture.py`).
 
-use ediabas::iface::obd::LineFeatures;
-use ediabas::iface::s29::CertificateSource;
 use ediabas::{
-    Builder, Ediabas, Error, ErrorCode, FileError, Interface, Port, Request, Result, ResultError,
-    ResultType,
+    Ediabas, Enet, Environment, Error, ErrorCode, FileError, Host, Interface, LogLevel, Obd, Port,
+    Request, Result, ResultError, ResultType, Settings, Trace,
 };
+use std::time::Duration;
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
 
-fn builder() -> Builder {
-    Ediabas::builder().ecu_path(DATA).simulation(DATA)
+fn settings() -> Settings {
+    Settings {
+        ecu_path: Some(DATA.into()),
+        simulation: Some(DATA.into()),
+        ..Default::default()
+    }
+}
+
+fn open() -> Result<Ediabas> {
+    Environment::new().open(settings(), Obd::default())
 }
 
 #[test]
 fn reads_typed_values() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let r = ecu.job("VALUES").run()?;
     assert_eq!(r.get::<u8>("byte")?, 200);
@@ -33,7 +40,7 @@ fn reads_typed_values() -> Result<()> {
 
 #[test]
 fn explains_unreadable_values() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let r = ecu.job("VALUES").run()?;
     assert_eq!(
@@ -56,7 +63,7 @@ fn explains_unreadable_values() -> Result<()> {
 
 #[test]
 fn passes_arguments() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let r = ecu.job("ECHO").arg("ä").arg(12).run()?;
     assert_eq!(r.get::<&[u8]>("DATA")?, b"\xe4;12");
@@ -70,7 +77,7 @@ fn passes_arguments() -> Result<()> {
 
 #[test]
 fn requests_apply_to_one_job() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let r = ecu.job("WANTED").result("b").run()?;
     assert!(r.get::<u8>("A").is_err());
@@ -83,7 +90,7 @@ fn requests_apply_to_one_job() -> Result<()> {
 
 #[test]
 fn separates_result_sets() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let r = ecu.job("SETS").run()?;
     let n: Vec<u8> = r.sets().map(|s| s.get("N")).collect::<Result<_, _>>()?;
@@ -96,7 +103,7 @@ fn separates_result_sets() -> Result<()> {
 
 #[test]
 fn talks_to_the_simulation() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     let request = [0x83, 0x12, 0xF1, 0x22, 0x10, 0x00];
     let r = ecu.job("SEND").binary_arg(request).run()?;
@@ -109,53 +116,103 @@ fn talks_to_the_simulation() -> Result<()> {
 
 #[test]
 fn translates_settings() -> Result<()> {
+    let env = Environment::new();
     let port = |p| -> Result<Option<String>> {
-        let ed = builder().interface(Interface::Obd(p)).build()?;
-        Ok(ed.config("ObdComPort").map(String::from))
+        let ed = env.open(settings(), Obd::new(p))?;
+        Ok(ed.setting("ObdComPort").map(String::from))
     };
     let text = |s: &str| Some(s.to_string());
-    assert_eq!(port(Port::Configured)?, None);
-    assert_eq!(port(Port::Serial("COM3".into()))?, text("COM3"));
-    assert_eq!(
-        port(Port::Bluetooth("/dev/rfcomm0".into()))?,
-        text("BLUETOOTH:/dev/rfcomm0")
-    );
-    assert_eq!(
-        port(Port::DeepObdWifi(text("10.0.0.1:23")))?,
-        text("DEEPOBDWIFI:10.0.0.1:23")
-    );
-    assert_eq!(
-        port(Port::Elm327Wifi(text("10.0.0.1")))?,
-        text("ELM327WIFI:10.0.0.1")
-    );
-    assert_eq!(port(Port::DeepObdWifi(None))?, text("DEEPOBDWIFI"));
-    assert_eq!(port(Port::Elm327Wifi(None))?, text("ELM327WIFI"));
-    let name = |i| -> Result<Option<String>> {
-        let ed = builder().interface(i).config("RetryComm", "0").build()?;
-        assert_eq!(ed.config("RetryComm"), Some("0"));
-        Ok(ed.config("Interface").map(String::from))
+    assert_eq!(port(Port::None)?, None);
+    for (p, name) in [
+        (Port::Serial("COM3".into()), "COM3"),
+        (
+            Port::Bluetooth("/dev/rfcomm0".into()),
+            "BLUETOOTH:/dev/rfcomm0",
+        ),
+        (
+            Port::DeepObdWifi(text("10.0.0.1:23")),
+            "DEEPOBDWIFI:10.0.0.1:23",
+        ),
+        (Port::Elm327Wifi(text("10.0.0.1")), "ELM327WIFI:10.0.0.1"),
+        (Port::DeepObdWifi(None), "DEEPOBDWIFI"),
+        (Port::Elm327Wifi(None), "ELM327WIFI"),
+    ] {
+        assert_eq!(Port::from(name), p);
+        assert_eq!(port(p)?.as_deref(), Some(name));
+    }
+    for (interface, name) in [
+        (Interface::default(), "STD:OBD"),
+        (Interface::Edic(Obd::default()), "EDIC"),
+        (Interface::Ads(Obd::default()), "ADS"),
+        (Enet::auto().into(), "ENET"),
+        ("rplus:icom_p".parse()?, "RPLUS:icom_p"),
+    ] {
+        let mut s = settings();
+        s.set("Interface", name);
+        s.retries = false;
+        assert!(s.interface().is_ok());
+        let ed = env.open(s, interface)?;
+        assert_eq!(ed.setting("Interface"), Some(name));
+        assert_eq!(ed.setting("RetryComm"), Some("0"));
+    }
+    assert!("STD:XYZ".parse::<Interface>().is_err());
+    let enet = Enet {
+        connect_timeout: Duration::from_secs(2),
+        ..Enet::at("10.0.0.2")
     };
-    assert_eq!(name(Interface::default())?, text("STD:OBD"));
-    assert_eq!(name(Interface::Edic(Port::Configured))?, text("EDIC"));
-    assert_eq!(name(Interface::Ads(Port::Configured))?, text("ADS"));
-    assert_eq!(name(Interface::Enet(None))?, text("ENET"));
-    let enet = Interface::Enet(text("10.0.0.2"));
-    let ed = builder().interface(enet.clone()).build()?;
-    assert_eq!(ed.config("EnetRemoteHost"), Some("10.0.0.2"));
-    let wrong = builder()
-        .certificate_source(CertificateSource::new(|_| None))
-        .build();
-    assert!(wrong.is_err());
-    let wrong = builder()
-        .interface(enet)
-        .line_features(LineFeatures::default());
-    assert!(wrong.build().is_err());
+    let ed = env.open(settings(), enet)?;
+    assert_eq!(ed.setting("EnetRemoteHost"), Some("10.0.0.2"));
+    assert_eq!(ed.setting("EnetTimeoutConnect"), Some("2000"));
+    assert_eq!(Host::from("auto:eth0"), Host::Adapter("eth0".into()));
+    Ok(())
+}
+
+#[test]
+fn reads_a_configuration_file() -> Result<()> {
+    let file = std::env::temp_dir().join(format!("ediabas-api-{}.config", std::process::id()));
+    let xml = |lock: u8| {
+        let entry = |k: &str, v: &str| format!("<add key='{k}' value='{v}'/>");
+        format!(
+            "<?xml version='1.0'?><configuration><appSettings>{}{}{}</appSettings></configuration>",
+            entry("RetryComm", "0"),
+            entry("Interface", "EDIC"),
+            entry("LockTrace", &lock.to_string())
+        )
+    };
+    let mut s = settings();
+    s.config_file = Some(file.clone());
+    s.set("MyOwn", "text");
+    s.trace = Trace {
+        level: Some(LogLevel::Error),
+        ..Default::default()
+    };
+    for (lock, level) in [(0, "2"), (1, "0")] {
+        std::fs::write(&file, xml(lock)).expect("file");
+        let ed = Environment::new().open(s.clone(), s.interface()?)?;
+        assert_eq!(ed.setting("interface"), Some("EDIC"));
+        assert_eq!(ed.setting("RetryComm"), Some("0"));
+        assert_eq!(ed.setting("MyOwn"), Some("text"));
+        assert_eq!(ed.setting("IfhTrace"), Some(level));
+    }
+    std::fs::remove_file(&file).expect("file");
+    Ok(())
+}
+
+#[test]
+fn one_environment_serves_several_instances() -> Result<()> {
+    let env = Environment::new();
+    let mut first = env.open(settings(), Interface::None)?;
+    let mut second = env.clone().open(settings(), Obd::default())?;
+    for ed in [&mut first, &mut second] {
+        let r = ed.load("fixture")?.job("VALUES").run()?;
+        assert_eq!(r.get::<u8>("BYTE")?, 200);
+    }
     Ok(())
 }
 
 #[test]
 fn moves_between_threads() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let r = std::thread::spawn(move || Ok(ed.load("fixture")?.job("VALUES").run()?.get("BYTE")?));
     let byte: Result<u8> = r.join().expect("thread");
     assert_eq!(byte?, 200);
@@ -164,7 +221,7 @@ fn moves_between_threads() -> Result<()> {
 
 #[test]
 fn results_outlive_the_instance() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let results = ed.load("fixture")?.job("VALUES").run()?;
     drop(ed);
     assert_eq!(results.get::<&str>("TEXT")?, "äbc");
@@ -185,7 +242,7 @@ fn reads_the_text_form_of_a_request() -> Result<()> {
 
 #[test]
 fn looks_into_the_program() -> Result<()> {
-    let mut ed = builder().build()?;
+    let mut ed = open()?;
     let mut ecu = ed.load("fixture")?;
     assert_eq!((ecu.has_job("values")?, ecu.has_job("NIX")?), (true, false));
     assert_eq!(ecu.table("NIX")?, None);
@@ -196,7 +253,7 @@ fn looks_into_the_program() -> Result<()> {
 
 #[test]
 fn says_what_is_wrong() {
-    let mut ed = builder().build().unwrap();
+    let mut ed = open().unwrap();
     let file_error = |r: Result<_>| match r {
         Err(Error::File { path, kind }) => (path, kind),
         _ => panic!("no file error"),
@@ -209,7 +266,11 @@ fn says_what_is_wrong() {
     let dir = std::env::temp_dir().join(format!("ediabas-api-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("short.prg"), [1; 0x20]).unwrap();
-    let mut ed = Ediabas::builder().ecu_path(&dir).build().unwrap();
+    let s = Settings {
+        ecu_path: Some(dir.clone()),
+        ..Default::default()
+    };
+    let mut ed = Environment::new().open(s, Interface::None).unwrap();
     let mut ecu = ed.load("short").unwrap();
     let (_, kind) = file_error(ecu.job("X").run().map(drop));
     std::fs::remove_dir_all(&dir).unwrap();

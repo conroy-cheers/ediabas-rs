@@ -7,14 +7,16 @@ use super::hsfz::{Conn, ConnType, Detect, Diag, Routing, Shared, Wire, DOIP_VERS
 use super::s29::{self, CertificateSource, Identity, Paths};
 use super::tls::{TlsError, TlsStream};
 use super::{
-    bmw_fast_len, checksum_sum, icom, log_answer_len, log_words, pki, EdInterface, Failure, Result,
-    Session, Simulation, IFH,
+    bmw_fast_len, checksum_sum, icom, log_answer_len, log_words, millis, pki, EdInterface, Failure,
+    Result, Session, Simulation, IFH,
 };
-use crate::ctx::{Ctx, LogLevel};
+use crate::config::Config;
 use crate::dotnet::{eq_ignore_case, is_white, starts_with_ignore_case};
 use crate::error::ErrorCode;
 use crate::format::string_to_value;
 use crate::ini::IniFile;
+use crate::log::LogLevel;
+use crate::settings::{settings, Setting};
 use crate::simfile::SimAddr;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -22,47 +24,226 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const RPLUS_SECTION: &str = "ICOM_P";
-const DIAG_PORT: i32 = 6801;
-const CONTROL_PORT: i32 = 6811;
-const DOIP_PORT: i32 = 13400;
-const SSL_PORT: i32 = 3496;
-const ENET_ACK_TIMEOUT: i32 = 5000;
+const DIAG_PORT: u16 = 6801;
+const CONTROL_PORT: u16 = 6811;
+const DOIP_PORT: u16 = 13400;
+const SSL_PORT: u16 = 3496;
+const ENET_ACK_TIMEOUT: Duration = Duration::from_millis(5000);
 const ICOM_TIMEOUT: Duration = Duration::from_millis(2000);
 /// `DoIpGwAddrDefault`
 const GATEWAY: u8 = 0x10;
 const SEC: fn(u32) -> ErrorCode = ErrorCode::sec;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
+/// Address of the vehicle
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Host {
+    /// Asks all adapters of the usual kinds of connections, see `EnetHostIdentService`.
+    #[default]
+    Auto,
+    /// Asks only the network adapters whose name starts with this text; `all` stands for all of them.
+    Adapter(String),
+    /// `<ip>`, `<ip>:DoIP` with up to two ports (diagnosis, TLS), or `<ip>:HSFZ` with up to two ports
+    /// (diagnosis, control).  An address with ports, but without a protocol, is that of an ICOM.
+    Address(String),
+}
+
+/// The text form of the original, for example `auto`, `auto:eth0` or an address
+impl From<&str> for Host {
+    fn from(text: &str) -> Self {
+        match (text, text.strip_prefix("auto:")) {
+            ("auto", _) => Host::Auto,
+            (_, Some(name)) => Host::Adapter(name.into()),
+            _ => Host::Address(text.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Host::Auto => f.write_str("auto"),
+            Host::Adapter(name) => write!(f, "auto:{name}"),
+            Host::Address(text) => f.write_str(text),
+        }
+    }
+}
+
+impl Setting for Host {
+    fn parse(text: &str) -> Self {
+        text.into()
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(self.to_string())
+    }
+}
+
+/// How the data of a DoIP connection is protected
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    #[default]
+    Tcp,
+    /// TLS, called `SSL` in the settings
+    Tls,
+}
+
+impl Setting for Network {
+    fn parse(text: &str) -> Self {
+        if eq_ignore_case(text, "SSL") {
+            Network::Tls
+        } else {
+            Network::Tcp
+        }
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(if *self == Network::Tls { "SSL" } else { "TCP" }.into())
+    }
+}
+
+/// How the tester proves its authority to the vehicle
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Authentication {
+    #[default]
+    None,
+    /// By service 0x29 with a certificate, see [`Enet::certificate_source`]
+    S29,
+}
+
+impl Setting for Authentication {
+    fn parse(text: &str) -> Self {
+        if eq_ignore_case(text, "S29") {
+            Authentication::S29
+        } else {
+            Authentication::None
+        }
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(format!("{self:?}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleProtocol {
     Hsfz,
     DoIp,
 }
 
-struct Settings {
-    remote_host: String,
-    network_protocol: String,
-    authentication: String,
-    vehicle_protocol: String,
-    ident_host: String,
-    tester: i32,
-    doip_tester: i32,
-    gateway: i32,
-    diag_port: i32,
-    control_port: i32,
-    doip_port: i32,
-    ssl_port: i32,
-    connect_timeout: i32,
-    ack_timeout: i32,
-    battery: i32,
-    ignition: i32,
-    add_timeout: i32,
-    add_timeout_icom: i32,
-    icom_allocate: bool,
-    icom_keep: bool,
-    /// `SslBC`: selects one of two TLS implementations of the original, which differ in the errors
-    bouncy_castle: bool,
-    paths: Paths,
+impl Setting for Vec<VehicleProtocol> {
+    fn parse(text: &str) -> Self {
+        text.split(',')
+            .map(|p| p.trim_matches(is_white))
+            .filter_map(|p| match p {
+                p if eq_ignore_case(p, "HSFZ") => Some(VehicleProtocol::Hsfz),
+                p if eq_ignore_case(p, "DoIP") => Some(VehicleProtocol::DoIp),
+                _ => None,
+            })
+            .collect()
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        let names = self.iter().map(|p| match p {
+            VehicleProtocol::Hsfz => "HSFZ",
+            VehicleProtocol::DoIp => "DoIP",
+        });
+        Ok(names.collect::<Vec<_>>().join(","))
+    }
+}
+
+impl Setting for Option<Ipv4Addr> {
+    fn parse(text: &str) -> Self {
+        parse_ip(text)
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(self.map_or(String::new(), |a| a.to_string()))
+    }
+}
+
+/// Logical address of a DoIP device.  The text form is always hexadecimal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DoIpAddress(pub u16);
+
+impl Setting for DoIpAddress {
+    fn parse(text: &str) -> Self {
+        let v = text.trim_matches(is_white);
+        DoIpAddress(if starts_with_ignore_case(v, "0x") {
+            u16::parse(v)
+        } else {
+            u16::parse(&format!("0x{v}"))
+        })
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(format!("0x{:04X}", self.0))
+    }
+}
+
+settings! {
+    /// Settings of the Ethernet interface
+    pub struct Enet {
+        host: Host = Host::Auto, ["RemoteHost", "EnetRemoteHost"];
+        /// Protocols in the order in which they are tried
+        protocols: Vec<VehicleProtocol> = vec![VehicleProtocol::Hsfz, VehicleProtocol::DoIp],
+            ["VehicleProtocol", "EnetVehicleProtocol"];
+        network: Network = Network::Tcp, ["NetworkProtocol", "EnetNetworkProtocol"];
+        authentication: Authentication = Authentication::None, ["Authentication", "EnetAuthentication"];
+        /// Address that is asked for vehicles
+        ident_host: Option<Ipv4Addr> = Some(Ipv4Addr::BROADCAST),
+            ["HostIdentService", "EnetHostIdentService"];
+        /// Address of the tester in HSFZ telegrams
+        tester_address: u8 = 0xF4, ["EnetTesterAddress"];
+        doip_tester_address: DoIpAddress = DoIpAddress(0x0EF3),
+            ["DoIPTesterAddress", "EnetDoIPTesterAddress"];
+        doip_gateway_address: DoIpAddress = DoIpAddress(0x0010),
+            ["DoipGatewayAddress", "EnetDoipGatewayAddress"];
+        diagnostic_port: u16 = DIAG_PORT, ["DiagnosticPort", "EnetDiagnosticPort"];
+        control_port: u16 = CONTROL_PORT, ["ControlPort", "EnetControlPort"];
+        doip_port: u16 = DOIP_PORT, ["PortDoIP", "EnetDoIPPort"];
+        tls_port: u16 = SSL_PORT, ["SslPort", "EnetSslPort"];
+        /// At least one second
+        connect_timeout: Duration = Duration::from_millis(5000), ["TimeoutConnect", "EnetTimeoutConnect"];
+        acknowledge_timeout: Duration = Duration::from_millis(2000),
+            ["TimeoutAcknowledge", "EnetTimeoutAcknowledge"];
+        /// Time added to all receive timeouts
+        add_receive_timeout: Duration = Duration::from_millis(1000), ["EnetAddRecTimeout"];
+        /// The same for an ICOM
+        add_receive_timeout_icom: Duration = Duration::from_millis(2000), ["EnetAddRecTimeoutIcom"];
+        /// Battery voltage reported to programs in mV; the vehicle does not tell it.
+        battery_voltage: i32 = 12000, ["EnetBatteryVoltage"];
+        /// Ignition voltage reported to programs in mV, if the ignition is on
+        ignition_voltage: i32 = 12000, ["EnetIgnitionVoltage"];
+        /// Reserves an ICOM before it is used and releases it afterwards.
+        allocate_icom: bool = false, ["EnetIcomAllocate"];
+        /// Does not release the ICOM.
+        keep_icom_allocated: bool = false, ["EnetKeepIcomAllocated"];
+        /// Reports errors of TLS connections like the original with BouncyCastle, not with the
+        /// implementation of the operating system.
+        bouncy_castle: bool = true, ["SslBC"];
+        /// Directory of the trusted certificates
+        trusted_path: String = String::new(), ["SslSecurityPath"];
+        /// Directory of the certificates for the authentication
+        certificate_path: String = String::new(), ["S29Path"];
+        /// Name of the certificate for the authentication
+        certificate: String = String::new(), ["selectCertificate"];
+        /// Directory for requests of certificates
+        json_request_path: String = String::new(), ["JSONRequestPath"];
+        /// Directory of the answers to these requests
+        json_response_path: String = String::new(), ["JSONResponsePath"];
+        /// Issues the certificates for the authentication while a connection is made, if none is
+        /// selected.
+        certificate_source: Option<CertificateSource> = None;
+    }
+}
+
+impl Enet {
+    /// Searches the vehicle.
+    pub fn auto() -> Self {
+        Self::default()
+    }
+
+    /// Uses the vehicle at this address, see [`Host::Address`].
+    pub fn at(address: impl Into<String>) -> Self {
+        Enet {
+            host: Host::Address(address.into()),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -72,11 +253,12 @@ struct Timing {
     retry_nr78: i32,
 }
 
-pub struct EnetInterface {
+pub(crate) struct EnetInterface {
     session: Session,
     sim: Simulation,
     rplus: Option<String>,
-    set: Settings,
+    set: Enet,
+    paths: Paths,
     par: Option<Vec<u32>>,
     answer_len: [i16; 2],
     repeats: u32,
@@ -92,41 +274,56 @@ pub struct EnetInterface {
     doip: bool,
     reconnect_required: bool,
 
-    certificate_source: Option<CertificateSource>,
     machine_key: Option<pki::Key>,
     identity: Option<Identity>,
 }
 
 impl EnetInterface {
-    pub fn new() -> Self {
-        EnetInterface {
-            session: Session::default(),
+    /// `rplus`: name of the RPLUS interface
+    pub fn new(
+        rplus: Option<String>,
+        mut set: Enet,
+        session: Session,
+        config: &Config,
+        ini_file: Option<&str>,
+    ) -> Self {
+        let named = rplus.as_ref().is_some_and(|r| !r.is_empty());
+        let get = |name: &str| {
+            let text = config.get(name).filter(|v| !v.is_empty());
+            text.map(String::from)
+        };
+        set.read(&|name| match name {
+            "RemoteHost" | "EnetRemoteHost" if named => None,
+            // depends on the next setting
+            "S29Path" => None,
+            _ => get(name),
+        });
+        if let Some(r) = rplus.as_ref().filter(|_| named) {
+            if let Some(v) = get(&format!("RemoteHost_{r}")) {
+                set.host = v.as_str().into();
+            }
+        }
+        let mut paths = Paths {
+            select: set.certificate.clone(),
+            json_request: set.json_request_path.clone(),
+            json_response: set.json_response_path.clone(),
+            ..Default::default()
+        };
+        if !set.trusted_path.is_empty() {
+            paths.set_trusted(set.trusted_path.clone());
+        }
+        if let Some(p) = Some(set.certificate_path.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| get("S29Path"))
+        {
+            paths.certificates = p;
+        }
+        let mut i = EnetInterface {
+            session,
             sim: Simulation::default(),
-            rplus: None,
-            set: Settings {
-                remote_host: "auto".into(),
-                network_protocol: "TCP".into(),
-                authentication: "None".into(),
-                vehicle_protocol: "HSFZ,DoIP".into(),
-                ident_host: "255.255.255.255".into(),
-                tester: 0xF4,
-                doip_tester: 0x0EF3,
-                gateway: 0x0010,
-                diag_port: DIAG_PORT,
-                control_port: CONTROL_PORT,
-                doip_port: DOIP_PORT,
-                ssl_port: SSL_PORT,
-                connect_timeout: 5000,
-                ack_timeout: 2000,
-                battery: 12000,
-                ignition: 12000,
-                add_timeout: 1000,
-                add_timeout_icom: 2000,
-                icom_allocate: false,
-                icom_keep: false,
-                bouncy_castle: true,
-                paths: Paths::default(),
-            },
+            rplus,
+            set,
+            paths,
             par: None,
             answer_len: [0; 2],
             repeats: 0,
@@ -139,23 +336,25 @@ impl EnetInterface {
             host: None,
             doip: false,
             reconnect_required: false,
-            certificate_source: None,
             machine_key: None,
             identity: None,
+        };
+        if let Some(ini) = ini_file {
+            if !named && !Self::is_ipv4(&i.set.host.to_string()) {
+                i.read_ini(ini);
+            }
         }
-    }
-
-    /// Issues the certificates for the authentication of DoIP connections over TLS.  It is asked if
-    /// the setting `selectCertificate` is empty.
-    pub fn set_certificate_source(&mut self, source: Option<CertificateSource>) {
-        self.certificate_source = source;
-    }
-
-    pub fn new_rplus() -> Self {
-        EnetInterface {
-            rplus: Some(RPLUS_SECTION.into()),
-            ..Self::new()
+        i.set.connect_timeout = i.set.connect_timeout.max(Duration::from_secs(1));
+        if i.set.network == Network::Tls && i.paths.select.is_empty() {
+            // creates the key, so that a certificate can be issued for it before the first connection
+            let path = &i.paths.certificates;
+            if s29::machine_key(path, &mut |t| i.session.log.ifh(|| t)).is_none() {
+                i.session
+                    .log
+                    .ifh(|| format!("S29 certificate generation failed path: '{path}'"));
+            }
         }
+        i
     }
 
     /// Writes a message after those of the receiver thread.
@@ -195,7 +394,7 @@ impl EnetInterface {
     }
 
     /// `DetectedVehicles`
-    fn detect(&self, host: &str, modes: &[Mode]) -> Vec<Conn> {
+    fn detect(&self, host: &str, modes: &[VehicleProtocol]) -> Vec<Conn> {
         self.log(|| format!("DetectedVehicles: RemoteHostConfig={host}"));
         let auto = starts_with_ignore_case(host, "auto");
         let filter: Option<Ipv4Addr> = host.split(':').next().and_then(parse_ip);
@@ -203,7 +402,10 @@ impl EnetInterface {
             let Some(ip) = filter else { return Vec::new() };
             self.log(|| format!("DetectedVehicles: RemoteHostIP={ip}"));
         }
-        let (hsfz, doip) = (modes.contains(&Mode::Hsfz), modes.contains(&Mode::DoIp));
+        let (hsfz, doip) = (
+            modes.contains(&VehicleProtocol::Hsfz),
+            modes.contains(&VehicleProtocol::DoIp),
+        );
         let name = |b| if b { "True" } else { "False" };
         self.log(|| format!("DetectedVehicles: HSFZ={}, DoIp={}", name(hsfz), name(doip)));
         if !hsfz && !doip {
@@ -215,26 +417,23 @@ impl EnetInterface {
         } else {
             String::new()
         };
-        if auto
-            && !adapters.starts_with(':')
-            && parse_ip(&self.set.ident_host) == Some(Ipv4Addr::BROADCAST)
-        {
+        if auto && !adapters.starts_with(':') && self.set.ident_host == Some(Ipv4Addr::BROADCAST) {
             adapters = ":all".into();
         }
-        let differs = |v: i32, std: i32| (v != std).then_some(v);
+        let differs = |v: u16, std: u16| (v != std).then_some(v.into());
         let d = Detect {
             hsfz,
             doip,
             filter: if auto { None } else { filter },
-            ident_host: &self.set.ident_host,
+            ident_host: self.set.ident_host,
             adapters,
-            ident_port: CONTROL_PORT as u16,
+            ident_port: CONTROL_PORT,
             doip_port: self.set.doip_port,
-            gateway: self.set.gateway,
-            diag_filter: differs(self.set.diag_port, DIAG_PORT),
+            gateway: self.set.doip_gateway_address.0,
+            diag_filter: differs(self.set.diagnostic_port, DIAG_PORT),
             doip_filter: differs(self.set.doip_port, DOIP_PORT),
-            ssl_filter: differs(self.set.ssl_port, SSL_PORT),
-            icom_owner: self.set.icom_allocate.then_some(icom::OWNER),
+            ssl_filter: differs(self.set.tls_port, SSL_PORT),
+            icom_owner: self.set.allocate_icom.then_some(icom::OWNER),
         };
         for (name, value) in [
             ("IP filter", d.filter.map(|v| v.to_string())),
@@ -252,14 +451,18 @@ impl EnetInterface {
     }
 
     /// Splits `ip[:protocol[:port[:port]]]`; the protocol is optional
-    fn parse_host(&mut self, modes: &mut Vec<Mode>) -> Option<Conn> {
-        let host = self.set.remote_host.clone();
+    fn parse_host(&mut self, modes: &mut Vec<VehicleProtocol>) -> Option<Conn> {
+        let host = self.set.host.to_string();
         let parts: Vec<&str> = host.split(':').collect();
         let named = |s: &str| parts.get(1).is_some_and(|p| eq_ignore_case(p, s));
         let (kind, mode, mut at) = if named("DoIP") {
-            (ConnType::DirectDoIp, Mode::DoIp, 2)
+            (ConnType::DirectDoIp, VehicleProtocol::DoIp, 2)
         } else {
-            (ConnType::DirectHsfz, Mode::Hsfz, 1 + named("HSFZ") as usize)
+            (
+                ConnType::DirectHsfz,
+                VehicleProtocol::Hsfz,
+                1 + named("HSFZ") as usize,
+            )
         };
         if at == 2 {
             *modes = vec![mode];
@@ -280,7 +483,7 @@ impl EnetInterface {
             return None;
         };
         let mut c = Conn::new(kind, ip);
-        if mode == Mode::DoIp {
+        if mode == VehicleProtocol::DoIp {
             (c.doip, c.ssl) = (a.unwrap_or(-1), b.unwrap_or(-1));
         } else {
             (c.diag, c.control) = (a.unwrap_or(-1), b.unwrap_or(-1));
@@ -295,14 +498,10 @@ impl EnetInterface {
         let port = u16::try_from(port).map_err(|_| {
             std::io::Error::other("Specified argument was out of the range of valid values.")
         })?;
-        let timeout = Duration::from_millis(self.set.connect_timeout.max(1) as u64);
-        let s = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout)?;
+        let address = SocketAddr::from((ip, port));
+        let s = TcpStream::connect_timeout(&address, self.set.connect_timeout)?;
         s.set_nodelay(true)?;
         Ok(s)
-    }
-
-    fn is_ssl(&self) -> bool {
-        eq_ignore_case(&self.set.network_protocol, "SSL")
     }
 
     /// `InterfaceConnect(reconnect)`
@@ -319,7 +518,7 @@ impl EnetInterface {
         if self.online() {
             return Ok(true);
         }
-        let (host, rplus) = (self.set.remote_host.clone(), self.rplus.clone());
+        let (host, rplus) = (self.set.host.to_string(), self.rplus.clone());
         let flag = if reconnect { "True" } else { "False" };
         self.log(|| {
             format!(
@@ -331,22 +530,14 @@ impl EnetInterface {
         let mut modes = Vec::new();
         if reconnect {
             self.log(|| "Reconnect: Use Last RPLUS Mode=False".into());
-            modes.push(if self.doip { Mode::DoIp } else { Mode::Hsfz });
+            modes.push(if self.doip {
+                VehicleProtocol::DoIp
+            } else {
+                VehicleProtocol::Hsfz
+            });
         } else {
             self.host = None;
-            for p in self
-                .set
-                .vehicle_protocol
-                .split(',')
-                .map(|p| p.trim_matches(is_white))
-            {
-                if eq_ignore_case(p, "HSFZ") {
-                    modes.push(Mode::Hsfz);
-                }
-                if eq_ignore_case(p, "DoIP") {
-                    modes.push(Mode::DoIp);
-                }
-            }
+            modes.clone_from(&self.set.protocols);
         }
         if rplus.is_some() {
             self.log(|| "*** RPLUS is not supported".into());
@@ -362,9 +553,9 @@ impl EnetInterface {
                         return Ok(false);
                     }
                     if c.is_doip() {
-                        modes = vec![Mode::DoIp];
+                        modes = vec![VehicleProtocol::DoIp];
                     } else if c.kind == ConnType::DirectHsfz || c.diag >= 0 || c.control >= 0 {
-                        modes = vec![Mode::Hsfz];
+                        modes = vec![VehicleProtocol::Hsfz];
                     }
                 }
                 found
@@ -376,23 +567,26 @@ impl EnetInterface {
             return Ok(false);
         };
         if modes.is_empty() {
-            let p = self.set.vehicle_protocol.clone();
-            self.log(|| format!("No valid vehicle protocol specified: '{p}'"));
+            self.log(|| "No valid vehicle protocol specified".into());
             return Ok(false);
         }
         for mode in modes {
-            self.doip = mode == Mode::DoIp;
+            self.doip = mode == VehicleProtocol::DoIp;
             let mut target = host.clone();
             let mut secure = None;
             if self.doip {
                 let ip = host.ip.to_string();
-                let Some(found) = self.detect(&ip, &[Mode::DoIp]).into_iter().next() else {
+                let Some(found) = self
+                    .detect(&ip, &[VehicleProtocol::DoIp])
+                    .into_iter()
+                    .next()
+                else {
                     self.log(|| format!("No DoIp UDP response for host: '{ip}'"));
                     continue;
                 };
                 target = found;
                 self.host = Some(target.clone());
-                if self.is_ssl() {
+                if self.set.network == Network::Tls {
                     match self.load_certificates(&target.vin)? {
                         Trust::Roots(roots) => secure = Some(roots),
                         Trust::Nothing => continue,
@@ -402,11 +596,11 @@ impl EnetInterface {
             }
             self.host = Some(target.clone());
             let (own, std) = match (self.doip, &secure) {
-                (true, Some(_)) => (target.ssl, self.set.ssl_port),
+                (true, Some(_)) => (target.ssl, self.set.tls_port),
                 (true, None) => (target.doip, self.set.doip_port),
-                _ => (target.diag, self.set.diag_port),
+                _ => (target.diag, self.set.diagnostic_port),
             };
-            let port = if own >= 0 { own } else { std };
+            let port = if own >= 0 { own } else { std.into() };
             if !reconnect {
                 self.reserve_icom(&target, true);
             }
@@ -433,9 +627,9 @@ impl EnetInterface {
     ) -> Result<bool> {
         self.log(|| format!("Connecting to: {ip}:{port}"));
         let tester = if self.doip {
-            self.set.doip_tester
+            self.set.doip_tester_address.0
         } else {
-            self.set.tester
+            self.set.tester_address.into()
         };
         // a new state, so that the receiver of the previous connection cannot disturb
         self.rx = Arc::default();
@@ -447,7 +641,7 @@ impl EnetInterface {
             Err(e) => Err(e.to_string()),
         };
         let opened = wire.and_then(|w| {
-            Diag::start(w, self.rx.clone(), self.doip, tester as u32).map_err(|e| e.to_string())
+            Diag::start(w, self.rx.clone(), self.doip, tester.into()).map_err(|e| e.to_string())
         });
         match opened {
             Ok(d) => self.diag = Some(d),
@@ -464,7 +658,7 @@ impl EnetInterface {
                 self.disconnect_net(reconnect);
                 return Ok(false);
             }
-            let s29 = eq_ignore_case(&self.set.authentication, "S29");
+            let s29 = self.set.authentication == Authentication::S29;
             self.log(|| format!("Authenticate S29: {}", if s29 { "True" } else { "False" }));
             if s29 && !reconnect && !self.authenticate()? {
                 let code = SEC(36);
@@ -499,7 +693,7 @@ impl EnetInterface {
     }
 
     fn simulated(&self) -> bool {
-        self.session.live.simulation().is_some()
+        self.session.simulation.is_some()
     }
 
     // ---- secured connections -------------------------------------------------------------------
@@ -510,7 +704,7 @@ impl EnetInterface {
         self.log_receiver();
         let mut messages = Vec::new();
         let log = &mut |t| messages.push(t);
-        let paths = self.set.paths.clone();
+        let paths = self.paths.clone();
         self.machine_key = None;
         self.identity = None;
         let trust = 'load: {
@@ -544,7 +738,7 @@ impl EnetInterface {
                 }
                 break 'load Trust::Roots(roots);
             }
-            if let (Some(source), Some(key)) = (&self.certificate_source, &self.machine_key) {
+            if let (Some(source), Some(key)) = (&self.set.certificate_source, &self.machine_key) {
                 self.identity = s29::ask_source(source, &paths, vin, &roots, key, log);
             }
             if self.identity.is_none() {
@@ -695,7 +889,7 @@ impl EnetInterface {
 
     /// Reserves or releases the ICOM, if this is one.  The connection does not depend on the result.
     fn reserve_icom(&self, host: &Conn, allocate: bool) {
-        let wanted = self.set.icom_allocate && (allocate || !self.set.icom_keep);
+        let wanted = self.set.allocate_icom && (allocate || !self.set.keep_icom_allocated);
         if !wanted || host.kind != ConnType::Icom {
             return;
         }
@@ -765,18 +959,18 @@ impl EnetInterface {
 
     fn ack_wait(&self) -> Duration {
         let extra = if self.doip {
-            self.set.ack_timeout
+            self.set.acknowledge_timeout
         } else {
             ENET_ACK_TIMEOUT
         };
-        Duration::from_millis(self.set.connect_timeout.wrapping_add(extra).max(0) as u64)
+        self.set.connect_timeout + extra
     }
 
     /// `DoIpRoutingActivation`
     fn activate_routing(&mut self) -> bool {
         for _ in 0..2 {
             self.rx.lock().routing = Routing::Requested;
-            let [hi, lo] = (self.set.doip_tester as u16).to_be_bytes();
+            let [hi, lo] = self.set.doip_tester_address.0.to_be_bytes();
             let request = [
                 DOIP_VERSION,
                 !DOIP_VERSION,
@@ -945,7 +1139,7 @@ impl EnetInterface {
         let (target, source, data) =
             Self::split_request(send).ok_or_else(|| std::io::Error::other("Invalid telegram"))?;
         let source = if source == 0xF1 {
-            self.set.tester as u8
+            self.set.tester_address
         } else {
             source
         };
@@ -1007,7 +1201,7 @@ impl EnetInterface {
         let (target, source, data) =
             Self::split_request(send).ok_or_else(|| std::io::Error::other("Invalid telegram"))?;
         let source = if source == 0xF1 {
-            self.set.doip_tester as u16
+            self.set.doip_tester_address.0
         } else {
             source as u16
         };
@@ -1130,13 +1324,13 @@ impl EnetInterface {
                 self.timing.std
             } else {
                 self.timing.nr78
-            }
-            .wrapping_add(if icom {
-                self.set.add_timeout_icom
+            };
+            let add = if icom {
+                self.set.add_receive_timeout_icom
             } else {
-                self.set.add_timeout
-            });
-            let Some(tel) = self.receive_data(Duration::from_millis(timeout.max(0) as u64)) else {
+                self.set.add_receive_timeout
+            };
+            let Some(tel) = self.receive_data(millis(timeout) + add) else {
                 self.log(|| "*** No data received".into());
                 if self.doip {
                     // request new routing activation
@@ -1191,10 +1385,10 @@ impl EnetInterface {
         if !self.bmw_fast {
             return Ok(Err(IFH(3)));
         }
-        let mut left = if self.session.live.no_retries {
-            0
-        } else {
+        let mut left = if self.session.live.retries {
             self.repeats
+        } else {
+            0
         };
         loop {
             let r = self.transmit_once(send)?;
@@ -1220,7 +1414,7 @@ impl EnetInterface {
             let port = if host.control >= 0 {
                 host.control
             } else {
-                self.set.control_port
+                self.set.control_port.into()
             };
             self.log(|| format!("TcpControlConnect: '{}':{port}", host.ip));
             match self.open_tcp(host.ip, port) {
@@ -1256,13 +1450,13 @@ impl EnetInterface {
         self.session
             .log
             .ifh(|| format!("Using remote host from ini file: '{host}'"));
-        self.set.remote_host = host;
+        self.set.host = host.as_str().into();
         for (section, key, name, target) in [
             (
                 "XEthernet",
                 "DiagnosticPort",
                 "diagnostic port",
-                &mut self.set.diag_port,
+                &mut self.set.diagnostic_port,
             ),
             (
                 "XEthernet",
@@ -1276,10 +1470,10 @@ impl EnetInterface {
                 "DoIp port",
                 &mut self.set.doip_port,
             ),
-            ("SSL", "SSLPORT", "DoIpSslPort port", &mut self.set.ssl_port),
+            ("SSL", "SSLPORT", "DoIpSslPort port", &mut self.set.tls_port),
         ] {
             if let Some(v) = get(section, key) {
-                *target = string_to_value(&v).0 as i32;
+                *target = u16::parse(&v);
                 let v = *target;
                 self.session
                     .log
@@ -1290,13 +1484,13 @@ impl EnetInterface {
             self.session
                 .log
                 .ifh(|| format!("Using DoIpSslSecurityPath from ini file: '{v}'"));
-            self.set.paths.trusted = v;
+            self.paths.trusted = v;
         }
         if let Some(v) = get("XEthernet", "VehicleProtocol") {
             self.session
                 .log
                 .ifh(|| format!("Using vehicle protocol from ini file: '{v}'"));
-            self.set.vehicle_protocol = v;
+            self.set.protocols = Setting::parse(&v);
         }
     }
 }
@@ -1356,12 +1550,6 @@ pub(super) fn parse_ip(s: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(high | *last as u32))
 }
 
-impl Default for EnetInterface {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl EdInterface for EnetInterface {
     fn session(&mut self) -> &mut Session {
         &mut self.session
@@ -1371,151 +1559,6 @@ impl EdInterface for EnetInterface {
     }
     fn sim_mut(&mut self) -> &mut Simulation {
         &mut self.sim
-    }
-
-    fn set_connection(&mut self, port: &str) {
-        if self.rplus.is_none() {
-            self.set.remote_host = port.into();
-        }
-    }
-
-    fn set_ifh_name(&mut self, name: &str) {
-        if self.rplus.is_none() {
-            return;
-        }
-        let parts: Vec<&str> = name.split(':').collect();
-        let trim = |s: &str| s.trim_matches(is_white).to_string();
-        self.rplus = Some(parts.get(1).map_or(RPLUS_SECTION.into(), |s| trim(s)));
-        for p in parts.get(2).unwrap_or(&"").split(';') {
-            if let [k, v] = p.split('=').collect::<Vec<_>>()[..] {
-                if eq_ignore_case(&trim(k), "RemoteHost") {
-                    self.set.remote_host = trim(v);
-                }
-            }
-        }
-    }
-
-    fn configure(&mut self, config: &Ctx, session: Session) {
-        self.session = session;
-        let rplus = self.rplus.as_ref().is_some_and(|r| !r.is_empty());
-        let get = |names: &[&str]| {
-            names
-                .iter()
-                .rev()
-                .find_map(|n| config.config(n).filter(|v| !v.is_empty()))
-                .map(String::from)
-        };
-        let number = |names: &[&str]| get(names).map(|v| string_to_value(&v).0 as i32);
-        // addresses are always hexadecimal
-        let address = |names: &[&str]| {
-            get(names).map(|v| {
-                let v = v.trim_matches(is_white);
-                let hex = if starts_with_ignore_case(v, "0x") {
-                    v.to_string()
-                } else {
-                    format!("0x{v}")
-                };
-                string_to_value(&hex).0 as i32
-            })
-        };
-        let s = &mut self.set;
-        for (target, names) in [
-            (
-                &mut s.network_protocol,
-                ["EnetNetworkProtocol", "NetworkProtocol"],
-            ),
-            (
-                &mut s.authentication,
-                ["EnetAuthentication", "Authentication"],
-            ),
-            (
-                &mut s.vehicle_protocol,
-                ["EnetVehicleProtocol", "VehicleProtocol"],
-            ),
-            (
-                &mut s.ident_host,
-                ["EnetHostIdentService", "HostIdentService"],
-            ),
-        ] {
-            if let Some(v) = get(&names) {
-                *target = v;
-            }
-        }
-        let host = match &self.rplus {
-            Some(r) if rplus => get(&[&format!("RemoteHost_{r}")]),
-            _ => get(&["EnetRemoteHost", "RemoteHost"]),
-        };
-        if let Some(v) = host {
-            s.remote_host = v;
-        }
-        for (target, value) in [
-            (&mut s.tester, number(&["EnetTesterAddress"])),
-            (
-                &mut s.doip_tester,
-                address(&["EnetDoIPTesterAddress", "DoIPTesterAddress"]),
-            ),
-            (
-                &mut s.gateway,
-                address(&["EnetDoipGatewayAddress", "DoipGatewayAddress"]),
-            ),
-            (
-                &mut s.diag_port,
-                number(&["EnetDiagnosticPort", "DiagnosticPort"]),
-            ),
-            (
-                &mut s.control_port,
-                number(&["EnetControlPort", "ControlPort"]),
-            ),
-            (&mut s.doip_port, number(&["EnetDoIPPort", "PortDoIP"])),
-            (&mut s.ssl_port, number(&["EnetSslPort", "SslPort"])),
-            (
-                &mut s.connect_timeout,
-                number(&["EnetTimeoutConnect", "TimeoutConnect"]),
-            ),
-            (&mut s.battery, number(&["EnetBatteryVoltage"])),
-            (&mut s.ignition, number(&["EnetIgnitionVoltage"])),
-            (
-                &mut s.ack_timeout,
-                number(&["EnetTimeoutAcknowledge", "TimeoutAcknowledge"]),
-            ),
-            (&mut s.add_timeout, number(&["EnetAddRecTimeout"])),
-            (&mut s.add_timeout_icom, number(&["EnetAddRecTimeoutIcom"])),
-        ] {
-            if let Some(v) = value {
-                *target = v;
-            }
-        }
-        s.icom_allocate = number(&["EnetIcomAllocate"]).is_some_and(|v| v != 0);
-        s.icom_keep = number(&["EnetKeepIcomAllocated"]).is_some_and(|v| v != 0);
-        s.bouncy_castle = number(&["SslBC"]).map_or(s.bouncy_castle, |v| v != 0);
-        if let Some(v) = get(&["SslSecurityPath"]) {
-            s.paths.set_trusted(v);
-        }
-        for (target, name) in [
-            (&mut s.paths.certificates, "S29Path"),
-            (&mut s.paths.select, "selectCertificate"),
-            (&mut s.paths.json_request, "JSONRequestPath"),
-            (&mut s.paths.json_response, "JSONResponsePath"),
-        ] {
-            if let Some(v) = get(&[name]) {
-                *target = v;
-            }
-        }
-        if let Some(ini) = &config.ini_file {
-            if !rplus && !Self::is_ipv4(&self.set.remote_host) {
-                self.read_ini(ini);
-            }
-        }
-        self.set.connect_timeout = self.set.connect_timeout.max(1000);
-        if self.is_ssl() && self.set.paths.select.is_empty() {
-            // creates the key, so that a certificate can be issued for it before the first connection
-            let path = &self.set.paths.certificates;
-            if s29::machine_key(path, &mut |t| self.session.log.ifh(|| t)).is_none() {
-                self.session
-                    .log
-                    .ifh(|| format!("S29 certificate generation failed path: '{path}'"));
-            }
-        }
     }
 
     fn connect(&mut self) -> Result<()> {
@@ -1625,9 +1668,9 @@ impl EdInterface for EnetInterface {
             format!(
                 "{} CommParameter Host={}, Tester=0x{:02X}, DiagPort={}, ControlPort={}",
                 self.interface_name(),
-                self.set.remote_host,
-                self.set.tester,
-                self.set.diag_port,
+                self.set.host,
+                self.set.tester_address,
+                self.set.diagnostic_port,
                 self.set.control_port
             )
         });
@@ -1683,7 +1726,7 @@ impl EdInterface for EnetInterface {
             return self.sim.ubat();
         }
         self.check_connected()?;
-        Ok(self.set.battery)
+        Ok(self.set.battery_voltage)
     }
 
     fn ignition_voltage(&mut self) -> Result<i32> {
@@ -1694,7 +1737,7 @@ impl EdInterface for EnetInterface {
         self.ensure_connection()?;
         self.check_connected()?;
         match self.read_ignition() {
-            Some(on) => Ok(if on { self.set.ignition } else { 0 }),
+            Some(on) => Ok(if on { self.set.ignition_voltage } else { 0 }),
             None => Err(IFH(3).into()),
         }
     }

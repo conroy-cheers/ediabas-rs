@@ -2,14 +2,14 @@
 
 use super::checksum_sum;
 use super::line::{
-    sleep_ms, wait_until, Line, LineConfig, LineFeatures, LineProtocol, Timeouts, BAUD_AUTO,
-    CAN_BUS_CHECK, CAN_DISCONNECT,
+    sleep_ms, wait_until, Line, LineConfig, LineProtocol, Timeouts, BAUD_AUTO, CAN_BUS_CHECK,
+    CAN_DISCONNECT,
 };
-use super::obd::{Kind, Params, Protocol};
+use super::obd::{Kind, Obd, Params, Protocol};
 use super::IFH;
-use crate::ctx::{Log, LogLevel};
-use crate::dotnet::{ends_with_ignore_case, format_f64};
+use crate::dotnet::ends_with_ignore_case;
 use crate::error::ErrorCode;
+use crate::log::{Log, LogLevel};
 use std::collections::BTreeMap;
 use std::sync::atomic::{
     AtomicBool, AtomicI16, AtomicI32, AtomicU32, AtomicUsize, Ordering::SeqCst,
@@ -84,8 +84,8 @@ pub(crate) struct Shared {
 pub(crate) struct Settings {
     pub p: Params,
     pub edic: Edic,
-    /// `RetryComm=0`
-    pub no_retries: bool,
+    /// `RetryComm`
+    pub retries: bool,
     pub sgbd_name: String,
 }
 
@@ -293,17 +293,11 @@ pub(crate) struct Comm {
     pub log: Log,
     pub shared: Arc<Shared>,
     pub line: Line,
-    pub features: LineFeatures,
+    set: Obd,
     pub p: Params,
     pub edic: Edic,
-    pub dtr_corr_com: f64,
-    pub dtr_corr_ftdi: f64,
-    pub add_rec_timeout: i32,
-    pub dtc_status_override: i32,
-    pub ecu_can_override: i32,
-    pub tester_can_override: i32,
-    /// `RetryComm=0`
-    pub no_retries: bool,
+    /// `RetryComm`
+    pub retries: bool,
     pub sgbd_name: String,
     pub baud: i32,
     pub even_parity: bool,
@@ -360,22 +354,16 @@ fn ones(b: u8) -> u8 {
 }
 
 impl Comm {
-    pub fn new(kind: Kind, log: Log) -> Self {
+    pub fn new(kind: Kind, log: Log, set: Obd) -> Self {
         Comm {
             kind,
             log,
             shared: Arc::default(),
             line: Line::default(),
-            features: LineFeatures::default(),
+            set,
             p: Params::default(),
             edic: Edic::default(),
-            dtr_corr_com: 0.3,
-            dtr_corr_ftdi: 0.3,
-            add_rec_timeout: 20,
-            dtc_status_override: -1,
-            ecu_can_override: -1,
-            tester_can_override: -1,
-            no_retries: false,
+            retries: true,
             sgbd_name: String::new(),
             baud: 0,
             even_parity: false,
@@ -403,8 +391,8 @@ impl Comm {
     fn sync(&mut self) {
         let new = lock(&self.shared.settings).take();
         if let Some(s) = new {
-            (self.p, self.edic, self.no_retries, self.sgbd_name) =
-                (s.p, s.edic, s.no_retries, s.sgbd_name);
+            (self.p, self.edic, self.retries, self.sgbd_name) =
+                (s.p, s.edic, s.retries, s.sgbd_name);
         }
     }
 
@@ -566,10 +554,10 @@ impl Comm {
         if self.p.protocol.is_none() {
             return Err(IFH(6));
         }
-        let repeats = if self.no_retries {
-            0
-        } else {
+        let repeats = if self.retries {
             self.shared.repeats.load(SeqCst)
+        } else {
+            0
         };
         let mut result = Ok(0);
         let mut i = 0;
@@ -750,7 +738,7 @@ impl Comm {
         match &mut self.line {
             Line::Adapter(a) => (keep_input || a.purge()) && a.send(data, set_dtr),
             Line::Serial(s) => {
-                let corr = self.dtr_corr_com;
+                let corr = self.set.dtr_time_com;
                 let mut transfer = || {
                     if !keep_input {
                         s.discard()?;
@@ -780,7 +768,7 @@ impl Comm {
         let Ok(len @ 1..) = usize::try_from(len) else {
             return true;
         };
-        let add = self.add_rec_timeout;
+        let add = self.set.add_receive_timeout.as_millis() as i32;
         let t = Timeouts {
             first: t.first.wrapping_add(add),
             end: t.end.wrapping_add(add),
@@ -892,19 +880,19 @@ impl Comm {
     fn has_auto_baud_rate(&self) -> bool {
         match &self.line {
             Line::Adapter(a) => a.has_auto_baud_rate(),
-            Line::Serial(_) => self.features.auto_baud_rate,
+            Line::Serial(_) => self.set.features.auto_baud_rate,
         }
     }
 
     fn has_auto_kwp1281(&mut self) -> bool {
         match &mut self.line {
             Line::Adapter(a) => a.has_auto_kwp1281(),
-            Line::Serial(_) => self.features.auto_kwp1281,
+            Line::Serial(_) => self.set.features.auto_kwp1281,
         }
     }
 
     fn has_precise_timeout(&self) -> bool {
-        matches!(self.line, Line::Serial(_)) && self.features.precise_timeout
+        matches!(self.line, Line::Serial(_)) && self.set.features.precise_timeout
     }
 
     // ---- KWP2000 and BMW-FAST ----------------------------------------------------------------
@@ -1496,10 +1484,9 @@ impl Comm {
         if !data_present {
             self.text_if(log, "No send data present");
         }
-        if self.dtc_status_override >= 0 && send[..len] == [0x19, 0x02, 0x0C] {
+        if let (Some(v), [0x19, 0x02, 0x0C]) = (self.set.dtc_status_override, &send[..len]) {
             // request error memory pendingDTC and confirmedDTC
-            send[2] = self.dtc_status_override as u8;
-            let v = send[2];
+            send[2] = v;
             if log {
                 self.log
                     .ifh(|| format!("Overriding UDS DTC status with {v:02X}"));
@@ -1507,11 +1494,11 @@ impl Comm {
         }
         let mut ids = [self.edic.ecu_can as i32, self.edic.tester_can as i32];
         for (id, v, name) in [
-            (0, self.ecu_can_override, "ECU"),
-            (1, self.tester_can_override, "tester"),
+            (0, self.set.ecu_can_id_override, "ECU"),
+            (1, self.set.tester_can_id_override, "tester"),
         ] {
-            if v >= 0 {
-                ids[id] = v;
+            if let Some(v) = v {
+                ids[id] = v.into();
                 if log {
                     self.log
                         .ifh(|| format!("Overriding UDS {name} CAN ID with {v:04X}"));
@@ -2284,15 +2271,5 @@ impl Comm {
             return self.fail("*** Sending stop byte failed", 3);
         }
         Ok(())
-    }
-
-    /// Part of the parameter line in the trace
-    pub fn describe(&self) -> String {
-        format!(
-            "CorrCom={}, CorrFtdi={}, RecTimeout={}",
-            format_f64(self.dtr_corr_com),
-            format_f64(self.dtr_corr_ftdi),
-            self.add_rec_timeout
-        )
     }
 }

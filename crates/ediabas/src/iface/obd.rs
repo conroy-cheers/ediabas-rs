@@ -1,28 +1,164 @@
 //! `EdInterfaceObd` with its variants `EdInterfaceEdic` and `EdInterfaceAds`.
 
-pub use super::line::LineFeatures;
-
 use super::comm::{
     lock, Comm, Command, Edic, Settings, Shared, Tel, Worker, ISO_TP_RESPONSE_OFFSET,
     KWP1281_INIT_LONG_DELAY, TRANS_BUFFER_SIZE,
 };
-use super::line::{Control, Line, LineConfig, LineProtocol, SerialLine};
+use super::line::{Control, Line, LineConfig, LineFeatures, LineProtocol, SerialLine};
 use super::{
     adapter::{Bluetooth, CustomWifi},
     elm::ElmWifi,
 };
-use super::{log_answer_len, log_words, EdInterface, Failure, Result, Session, Simulation, IFH};
-use crate::ctx::{Ctx, Log};
-use crate::dotnet::starts_with_ignore_case;
-use crate::format::{string_to_float, string_to_value};
+use super::{
+    log_answer_len, log_words, AdapterInfo, EdInterface, Failure, Result, Session, Simulation, IFH,
+};
+use crate::config::Config;
+use crate::dotnet::{format_f64, starts_with_ignore_case};
+use crate::format::string_to_value;
+use crate::log::Log;
+use crate::settings::{settings, Setting};
 use crate::simfile::SimAddr;
 use serialport::SerialPort;
 use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 const DEFAULT_STD_TIMEOUT: i32 = 60000;
 
+/// What an OBD, EDIC or ADS interface is connected to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Port {
+    /// There is none, which is sufficient for a simulation.
+    #[default]
+    None,
+    /// Serial port, for example `/dev/ttyUSB0` or `COM3`
+    Serial(String),
+    /// Adapter with the replacement firmware at a Bluetooth serial port, for example `/dev/rfcomm0`
+    Bluetooth(String),
+    /// Adapter with the replacement firmware in the network: `<ip>` or `<ip>:<port>`.  `None` stands
+    /// for an adapter this computer has a direct wireless connection to: `192.168.4.1` in the
+    /// network of an ESP-Link module, `192.168.0.10` otherwise.
+    DeepObdWifi(Option<String>),
+    /// ELM327 compatible adapter in the network: `<ip>` or `<ip>:<port>`.  `None` stands for the
+    /// address `192.168.0.10`, which these adapters usually have.
+    Elm327Wifi(Option<String>),
+}
+
+const BLUETOOTH: &str = "BLUETOOTH";
+const DEEP_OBD_WIFI: &str = "DEEPOBDWIFI";
+const ELM327_WIFI: &str = "ELM327WIFI";
+
+/// The text form of the original.  What does not look like an adapter is a serial port.
+impl From<&str> for Port {
+    fn from(text: &str) -> Self {
+        let (kind, address) = match text.split_once(':') {
+            Some((k, a)) => (k, Some(a.to_string())),
+            None => (text, None),
+        };
+        match (kind, address) {
+            ("", None) => Port::None,
+            (BLUETOOTH, Some(a)) => Port::Bluetooth(a),
+            (DEEP_OBD_WIFI, a) => Port::DeepObdWifi(a),
+            (ELM327_WIFI, a) => Port::Elm327Wifi(a),
+            _ => Port::Serial(text.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, address) = match self {
+            Port::None => return Ok(()),
+            Port::Serial(p) => return f.write_str(p),
+            Port::Bluetooth(p) => (BLUETOOTH, Some(p)),
+            Port::DeepObdWifi(a) => (DEEP_OBD_WIFI, a.as_ref()),
+            Port::Elm327Wifi(a) => (ELM327_WIFI, a.as_ref()),
+        };
+        match address {
+            Some(a) => write!(f, "{kind}:{a}"),
+            None => f.write_str(kind),
+        }
+    }
+}
+
+impl Setting for Port {
+    fn parse(text: &str) -> Self {
+        text.into()
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(self.to_string())
+    }
+}
+
+/// Numbers with `:` in between
+impl Setting for Vec<u32> {
+    fn parse(text: &str) -> Self {
+        text.split(':')
+            .map(|p| string_to_value(p).0 as u32)
+            .collect()
+    }
+    fn text(&self) -> crate::error::Result<String> {
+        Ok(self
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(":"))
+    }
+}
+
+settings! {
+    /// Settings of an OBD, EDIC or ADS interface
+    pub struct Obd {
+        port: Port = Port::None, ["ObdComPort"];
+        /// Abilities of the cable at a serial port.  The default is that of the original, which does
+        /// not suit plain K-line cables for protocols with a 5 baud initialization.
+        features: LineFeatures = LineFeatures::default();
+        /// The interface has only an on/off signal for the battery; this is the voltage for "on" in mV.
+        battery_voltage: i32 = 12000, ["ObdBatteryVoltage"];
+        /// The same for the ignition
+        ignition_voltage: i32 = 12000, ["ObdIgnitionVoltage"];
+        /// Keeps the connection to an adapter with the replacement firmware for the next instance of
+        /// the same environment.
+        keep_open: bool = false, ["ObdKeepConnectionOpen"];
+        /// Time added to all receive timeouts
+        add_receive_timeout: Duration = Duration::from_millis(20), ["ObdAddRecTimeout"];
+        /// Correction of the time that DTR stays active after sending in ms, for ports without FTDI chip
+        dtr_time_com: f64 = 0.3, ["ObdDtrTimeCorrCom"];
+        /// The same for FTDI chips, only shown in the trace
+        dtr_time_ftdi: f64 = 0.3, ["ObdDtrTimeCorrFtdi"];
+        /// Only shown in the trace
+        ftdi_bit_bang: bool = false, ["ObdFtdiBitBang"];
+        /// Protocols (first communication parameter) that are refused
+        disabled_concepts: Vec<u32> = Vec::new(), ["ObdDisabledConcepts"];
+        /// Status mask that replaces 0x0C when error memories are read by service 0x19 (EDIC)
+        dtc_status_override: Option<u8> = None, ["ObdUdsDtcStatusOverride"];
+        /// CAN ID that replaces that of the control unit (EDIC)
+        ecu_can_id_override: Option<u16> = None, ["ObdUdsEcuCanIdOverride"];
+        /// CAN ID that replaces that of the tester (EDIC)
+        tester_can_id_override: Option<u16> = None, ["ObdUdsTesterCanIdOverride"];
+    }
+}
+
+impl Obd {
+    pub fn new(port: Port) -> Self {
+        Obd {
+            port,
+            ..Default::default()
+        }
+    }
+
+    /// Part of the trace
+    fn describe(&self) -> String {
+        format!(
+            "CorrCom={}, CorrFtdi={}, RecTimeout={}",
+            format_f64(self.dtr_time_com),
+            format_f64(self.dtr_time_ftdi),
+            self.add_receive_timeout.as_millis()
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub(crate) enum Kind {
     Obd,
     Edic,
     Ads,
@@ -80,13 +216,14 @@ enum LineKind {
 }
 
 impl LineKind {
+    /// Adapters are also recognized with other spellings than those of [`Port`].
     fn of(port: &str) -> Self {
         let is = |id: &str| starts_with_ignore_case(port, id);
-        if is("BLUETOOTH") {
+        if is(BLUETOOTH) {
             LineKind::Bluetooth
-        } else if is("ELM327WIFI") {
+        } else if is(ELM327_WIFI) {
             LineKind::Elm
-        } else if is("DEEPOBDWIFI") {
+        } else if is(DEEP_OBD_WIFI) {
             LineKind::Wifi
         } else {
             LineKind::Serial
@@ -119,7 +256,7 @@ impl LineStore {
     }
 }
 
-pub struct ObdInterface {
+pub(crate) struct ObdInterface {
     kind: Kind,
     session: Session,
     sim: Simulation,
@@ -137,23 +274,27 @@ pub struct ObdInterface {
     has_ignition_status: bool,
     control: Option<Arc<Control>>,
     dsr: Option<Box<dyn SerialPort>>,
+    set: Obd,
+    /// Text form of the port
     com_port: String,
-    params_text: String,
-    bit_bang: bool,
-    dtc_status_override: i32,
-    ecu_can_override: i32,
-    disabled: Vec<i32>,
-    battery_voltage: i32,
-    ignition_voltage: i32,
-    features: LineFeatures,
 }
 
 impl ObdInterface {
-    pub fn new(kind: Kind) -> Self {
-        let comm = Comm::new(kind, Log::none());
+    pub fn new(kind: Kind, mut set: Obd, session: Session, config: &Config) -> Self {
+        let get = |name: &str| config.get(name).map(String::from);
+        if set.port == Port::None {
+            let own = match kind {
+                Kind::Obd => None,
+                Kind::Edic => get("EdicComPort"),
+                Kind::Ads => get("AdsComPort"),
+            };
+            set.port = own.map_or(Port::None, |p| p.as_str().into());
+        }
+        set.read(&get);
+        let comm = Comm::new(kind, session.log.clone(), set.clone());
         ObdInterface {
             kind,
-            session: Session::default(),
+            session,
             sim: Simulation::default(),
             par: None,
             p: Params::default(),
@@ -167,37 +308,8 @@ impl ObdInterface {
             has_ignition_status: false,
             control: None,
             dsr: None,
-            com_port: String::new(),
-            params_text: String::new(),
-            bit_bang: false,
-            dtc_status_override: -1,
-            ecu_can_override: -1,
-            disabled: Vec::new(),
-            battery_voltage: 12000,
-            ignition_voltage: 12000,
-            features: LineFeatures::default(),
-        }
-    }
-
-    /// Properties of the K-line adapter at a serial port
-    pub fn set_line_features(&mut self, features: LineFeatures) {
-        self.features = features;
-    }
-
-    /// `IsEcuConnected`
-    pub fn ecu_connected(&self) -> bool {
-        self.shared.connected()
-    }
-
-    /// `AdapterVersion`, `AdapterSerial` and `AdapterVoltage` of an adapter with the firmware of the
-    /// original project
-    pub fn adapter_info(&mut self) -> (Option<i32>, Option<Vec<u8>>, Option<f64>) {
-        if !self.connected {
-            return (None, None, None);
-        }
-        match &mut self.comm().line {
-            Line::Adapter(a) => (a.version(), a.serial(), a.voltage()),
-            Line::Serial(_) => (None, None, None),
+            com_port: set.port.to_string(),
+            set,
         }
     }
 
@@ -242,8 +354,8 @@ impl ObdInterface {
         *lock(&self.shared.settings) = Some(Settings {
             p: self.p.clone(),
             edic: self.edic.clone(),
-            no_retries: self.session.live.no_retries,
-            sgbd_name: self.session.live.sgbd_name.clone(),
+            retries: self.session.live.retries,
+            sgbd_name: self.session.sgbd_name.clone(),
         });
     }
 
@@ -358,15 +470,19 @@ impl ObdInterface {
                 "{} CommParameter Port={}, {}, BitBang={}",
                 self.interface_name(),
                 self.com_port,
-                self.params_text,
-                if self.bit_bang { "True" } else { "False" }
+                self.set.describe(),
+                if self.set.ftdi_bit_bang {
+                    "True"
+                } else {
+                    "False"
+                }
             )
         });
         let concept = par[0];
-        if let Some(d) = self.disabled.iter().find(|&&d| d as i64 == concept as i64) {
+        if self.set.disabled_concepts.contains(&concept) {
             self.session
                 .log
-                .ifh(|| format!("*** Concept {d:04X} disabled"));
+                .ifh(|| format!("*** Concept {concept:04X} disabled"));
             return Err(IFH(14).into());
         }
         let echo = self.comm().echo();
@@ -753,16 +869,14 @@ impl ObdInterface {
                 }
                 return Ok(Vec::new());
             }
-            if self.dtc_status_override >= 0 && request == [0x19, 0x02, 0x0C] {
-                request[2] = self.dtc_status_override as u8;
-                let v = request[2];
+            if let (Some(v), [0x19, 0x02, 0x0C]) = (self.set.dtc_status_override, &request[..]) {
+                request[2] = v;
                 self.session
                     .log
                     .ifh(|| format!("Overriding UDS DTC status with {v:02X}"));
             }
-            if self.ecu_can_override >= 0 {
-                let v = self.ecu_can_override;
-                addr.ecu = Some(v);
+            if let Some(v) = self.set.ecu_can_id_override {
+                addr.ecu = Some(v.into());
                 self.session
                     .log
                     .ifh(|| format!("Overriding UDS ECU CAN ID with {v:04X}"));
@@ -810,7 +924,7 @@ impl ObdInterface {
     }
 
     fn simulated(&self) -> bool {
-        self.session.live.simulation().is_some()
+        self.session.simulation.is_some()
     }
 }
 
@@ -819,8 +933,20 @@ impl EdInterface for ObdInterface {
         &mut self.session
     }
 
-    fn set_connection(&mut self, port: &str) {
-        self.com_port = port.into();
+    fn ecu_connected(&self) -> bool {
+        self.shared.connected()
+    }
+
+    fn adapter_info(&mut self) -> AdapterInfo {
+        let connected = self.connected;
+        match &mut self.comm().line {
+            Line::Adapter(a) if connected => AdapterInfo {
+                version: a.version(),
+                serial: a.serial(),
+                voltage: a.voltage(),
+            },
+            _ => AdapterInfo::default(),
+        }
     }
 
     fn sim(&self) -> &Simulation {
@@ -828,60 +954,6 @@ impl EdInterface for ObdInterface {
     }
     fn sim_mut(&mut self) -> &mut Simulation {
         &mut self.sim
-    }
-
-    fn configure(&mut self, config: &Ctx, session: Session) {
-        self.session = session;
-        // `StopCommThread` has no trace yet
-        if let Some(w) = self.worker.take() {
-            w.stop();
-        }
-        self.comm().stop_frequent();
-        let number = |n: &str| config.config(n).map(|v| string_to_value(v).0);
-        let mut c = lock(&self.comm);
-        c.log = self.session.log.clone();
-        (c.valid_kline, c.valid_can) = (false, false);
-        let port = match self.kind {
-            Kind::Obd => None,
-            Kind::Edic => config.config("EdicComPort"),
-            Kind::Ads => config.config("AdsComPort"),
-        };
-        if let Some(p) = port.or(config.config("ObdComPort")) {
-            self.com_port = p.into();
-        }
-        if let Some(v) = number("ObdUdsDtcStatusOverride") {
-            self.dtc_status_override = v as i32;
-        }
-        if let Some(v) = number("ObdUdsEcuCanIdOverride") {
-            self.ecu_can_override = v as i32;
-        }
-        if let Some(v) = config.config("ObdDisabledConcepts") {
-            self.disabled = v.split(':').map(|p| string_to_value(p).0 as i32).collect();
-        }
-        if let Some(v) = config.config("ObdDtrTimeCorrCom") {
-            c.dtr_corr_com = string_to_float(v).0;
-        }
-        if let Some(v) = config.config("ObdDtrTimeCorrFtdi") {
-            c.dtr_corr_ftdi = string_to_float(v).0;
-        }
-        if let Some(v) = number("ObdAddRecTimeout") {
-            c.add_rec_timeout = v as i32;
-        }
-        if let Some(v) = number("ObdFtdiBitBang") {
-            self.bit_bang = v != 0;
-        }
-        if let Some(v) = number("ObdUdsTesterCanIdOverride") {
-            c.tester_can_override = v as i32;
-        }
-        if let Some(v) = number("ObdBatteryVoltage") {
-            self.battery_voltage = v as i32;
-        }
-        if let Some(v) = number("ObdIgnitionVoltage") {
-            self.ignition_voltage = v as i32;
-        }
-        (c.dtc_status_override, c.ecu_can_override) =
-            (self.dtc_status_override, self.ecu_can_override);
-        self.params_text = c.describe();
     }
 
     fn connect(&mut self) -> Result<()> {
@@ -897,8 +969,8 @@ impl EdInterface for ObdInterface {
         self.line_kind = LineKind::of(&self.com_port);
         self.last_kind = self.line_kind;
         self.has_ignition_status = false;
-        let log = self.session.log.clone();
-        let mut line = self.session.env.lines().take(self.line_kind, &log);
+        let store = self.session.env.lines();
+        let mut line = store.take(self.line_kind, &self.session.log);
         let opened = match &mut line {
             Line::Adapter(a) => {
                 a.set_keep_open(self.session.live.keep_open);
@@ -921,9 +993,7 @@ impl EdInterface for ObdInterface {
             }
         };
         let mut c = self.comm();
-        c.log = log;
         c.line = line;
-        c.features = self.features;
         c.connected();
         drop(c);
         if opened {
@@ -1199,7 +1269,7 @@ impl EdInterface for ObdInterface {
         }
         self.check_connected()?;
         let voltage = if self.dsr_state()? {
-            self.battery_voltage
+            self.set.battery_voltage
         } else {
             0
         };
@@ -1218,7 +1288,7 @@ impl EdInterface for ObdInterface {
         let fast = self.p.protocol == Some(Protocol::BmwFast);
         if !self.has_ignition_status || self.is_edic() || (self.p.protocol.is_some() && !fast) {
             let voltage = if self.dsr_state()? {
-                self.ignition_voltage
+                self.set.ignition_voltage
             } else {
                 0
             };
@@ -1243,7 +1313,7 @@ impl EdInterface for ObdInterface {
             Err(Failure::Code(_)) => {
                 let m = "Read ignition status failed, assume active";
                 self.session.log.text(m);
-                return Ok(self.ignition_voltage);
+                return Ok(self.set.ignition_voltage);
             }
             Err(e) => return Err(e),
         };
@@ -1266,7 +1336,7 @@ impl EdInterface for ObdInterface {
                 false
             }
         };
-        let voltage = if on { self.ignition_voltage } else { 0 };
+        let voltage = if on { self.set.ignition_voltage } else { 0 };
         self.session
             .log
             .ifh(|| format!("Ignition voltage: {voltage}"));

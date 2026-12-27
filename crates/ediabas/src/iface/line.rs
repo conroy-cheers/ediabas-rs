@@ -1,7 +1,7 @@
 //! Connection to the ECU used by `EdInterfaceObd`: a serial port or one of the adapters that
 //! replace it (`Interface*Func` in the original).
 
-use crate::ctx::Log;
+use crate::log::Log;
 use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -54,7 +54,7 @@ pub(crate) trait Adapter: Send {
     /// ECU addresses for functional requests, used by ELM327 adapters only
     fn set_functional_addresses(&mut self, _addr: Vec<u8>) {}
     /// `ObdKeepConnectionOpen`, `None` while the library is unloaded
-    fn set_keep_open(&mut self, _keep: Option<i32>) {}
+    fn set_keep_open(&mut self, _keep: Option<bool>) {}
     fn connect(&mut self, port: &str) -> bool;
     fn disconnect(&mut self) -> bool;
     fn set_config(&mut self, c: LineConfig) -> bool;

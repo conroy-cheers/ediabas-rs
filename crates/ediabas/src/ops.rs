@@ -1,6 +1,5 @@
 //! Instruction decoding and the BEST/1 opcodes (`EdOperations.cs`).
 
-use crate::ctx::LogLevel;
 use crate::dotnet::{cp1252_encode, format_f64, len16, to_byte_hex, upper};
 use crate::ediabas::{Ediabas, UserFile};
 use crate::error::{ErrorCode, Fault, ProgramError};
@@ -8,6 +7,7 @@ use crate::format::{
     hex_to_bytes, round_significant, string_to_float, string_to_value, value_to_bcd,
 };
 use crate::format::{ResultData, ResultType, Value};
+use crate::log::LogLevel;
 use crate::names::{combine, real_file_name, GRP_EXT, PRG_EXT};
 use crate::program::{Program, Seek};
 use crate::vm::{Machine, Mode, Operand, Part, Raw, Reg};
@@ -132,14 +132,14 @@ impl Ediabas {
 
     /// `GetOpText` for the trace; reading the operands may raise an error like in the original.
     fn trace_step(&mut self, mark: char, addr: u32, name: &str, s: &Step) -> Result<()> {
-        if !self.ctx.log_cached(LogLevel::Info) {
+        if !self.log.cached(LogLevel::Info) {
             return Ok(());
         }
         let t0 = self.vm.regs.op_text(&mut self.traps, &s.a0)?;
         let t1 = self.vm.regs.op_text(&mut self.traps, &s.a1)?;
         let sep = |sep: &str, t: String| if t.is_empty() { t } else { format!("{sep}{t}") };
         let (t0, t1) = (sep(" ", t0), sep(", ", t1));
-        self.ctx.log(LogLevel::Info, || {
+        self.log.write(LogLevel::Info, || {
             format!("{mark}{addr:08X}: {name}{t0}{t1}")
         });
         Ok(())
@@ -376,7 +376,7 @@ impl Ediabas {
         let file = self.text(a1)?;
         if !file.is_empty() {
             let paths =
-                [PRG_EXT, GRP_EXT].map(|e| combine(&self.ctx.ecu_path, &format!("{file}{e}")));
+                [PRG_EXT, GRP_EXT].map(|e| combine(self.config.ecu_path(), &format!("{file}{e}")));
             let exact = paths.iter().find(|p| std::path::Path::new(p).is_file());
             let path = exact.or_else(|| {
                 paths
@@ -384,7 +384,7 @@ impl Ediabas {
                     .find(|p| Program::open(p, &self.file_names).is_some())
             });
             let missing = |e: &mut Self| {
-                e.ctx.log(LogLevel::Error, || {
+                e.log.write(LogLevel::Error, || {
                     format!("OpTabsetex: File not found '{file}'")
                 });
                 e.error(ErrorCode::sys(2))
@@ -439,7 +439,7 @@ impl Ediabas {
         }
         let (index, row) = (self.job.table_index, self.job.table_row);
         let name = self.text(a1)?;
-        self.ctx.log(LogLevel::Info, || {
+        self.log.write(LogLevel::Info, || {
             format!("GetTableEntry: TabIdx={index}, RowIdx={row}, Col='{name}'")
         });
         let mut column_invalid = false;
@@ -460,13 +460,13 @@ impl Ediabas {
         }
         match entry {
             Some(e) => {
-                self.ctx
-                    .log(LogLevel::Info, || format!("GetTableEntry: Entry='{e}'"));
+                self.log
+                    .write(LogLevel::Info, || format!("GetTableEntry: Entry='{e}'"));
                 self.put_text(a0, &e)
             }
             None => {
-                self.ctx
-                    .log(LogLevel::Info, || format!("GetTableEntry: {problem}"));
+                self.log
+                    .write(LogLevel::Info, || format!("GetTableEntry: {problem}"));
                 if row < 0 && !column_invalid {
                     // the table has changed: garbage in EDIABAS, but no error
                     return self.put_text(a0, "");
@@ -963,14 +963,8 @@ impl Ediabas {
             // ---- numbers -------------------------------------------------------------------------------
             0x3A => {
                 let (v, valid) = string_to_float(&self.text(a1)?);
-                if !valid {
-                    let compat = self
-                        .ctx
-                        .config_for_sgbd("CompatMode")
-                        .map_or(0, |c| string_to_value(c).0);
-                    if compat as i32 == 0 {
-                        return Ok(self.traps.raise(BIP(11))?);
-                    }
+                if !valid && self.config.value("CompatMode") != Some(true) {
+                    return Ok(self.traps.raise(BIP(11))?);
                 }
                 self.put_float(a0, v)
             }
@@ -1242,7 +1236,7 @@ impl Ediabas {
             // ---- configuration, shared memory, time, progress ----------------------------------------------
             0x89 | 0x8A => {
                 let name = self.text(a1)?;
-                let Some(v) = self.ctx.config_for_sgbd(&name).map(String::from) else {
+                let Some(v) = self.config.get_for_program(&name).map(String::from) else {
                     return Ok(());
                 };
                 if op == 0x89 {
@@ -1253,17 +1247,17 @@ impl Ediabas {
             0x8B => {
                 let v = self.val0(a1)?.to_string();
                 let name = self.text(a0)?;
-                Ok(self.ctx.set_config_from_job(&name, &v)?)
+                Ok(self.config.set_from_program(&name, &v)?)
             }
             0x93 => {
                 let key = upper(&self.text(a0)?);
                 let data = self.bytes(a1)?;
-                self.ctx.env.set_shared_memory(key, data);
+                self.env.set_shared_memory(key, data);
                 Ok(())
             }
             0x94 => {
                 let key = upper(&self.text(a1)?);
-                let data = self.ctx.env.shared_memory(&key);
+                let data = self.env.shared_memory(&key);
                 self.flags().carry = data.is_none();
                 self.put_bytes(a0, data.unwrap_or_default())
             }
@@ -1316,12 +1310,12 @@ impl Ediabas {
             0x9F | 0xA2 => {
                 let name = self.text(a0)?;
                 if op == 0x9F {
-                    self.ctx.log(LogLevel::Info, || {
+                    self.log.write(LogLevel::Info, || {
                         format!("OpPlink: Ignoring plugin '{name}'")
                     });
                 } else {
                     let v = self.val0(a1)?;
-                    self.ctx.log(LogLevel::Info, || {
+                    self.log.write(LogLevel::Info, || {
                         format!("OpPlinkv: Ignoring plugin '{name}' version {v:04X}")
                     });
                 }
@@ -1331,8 +1325,8 @@ impl Ediabas {
                 let name = [
                     "Ppush", "Ppop", "Ppushflt", "Ppopflt", "Ppushy", "Ppopy", "Pjtsr",
                 ][op as usize - 0xA3];
-                self.ctx
-                    .log(LogLevel::Info, || format!("Op{name}: Ignoring"));
+                self.log
+                    .write(LogLevel::Info, || format!("Op{name}: Ignoring"));
                 match op {
                     0xA4 => {
                         self.put(a0, 0)?;

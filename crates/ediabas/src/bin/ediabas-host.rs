@@ -2,11 +2,10 @@
 
 use ediabas::dotnet::{self, FloatCast};
 use ediabas::error::Result as EdResult;
-use ediabas::iface::obd::{Kind, LineFeatures, ObdInterface};
 use ediabas::simfile::{SimAddr, SimFile};
 use ediabas::{
-    format, format_result, iface, names, Ediabas, Environment, Request, ResultData, ResultType,
-    Results, Value,
+    format, format_result, names, Ediabas, Environment, Interface, Request, ResultData, ResultType,
+    Results, Settings, Value,
 };
 use std::io::{BufRead, Write};
 use std::sync::{
@@ -164,28 +163,18 @@ fn dump(ed: &Ediabas, out: &Out) {
 
 fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
     let max: u64 = w[3].parse().unwrap_or(0);
-    let mut ed = Ediabas::new(env, Some(&w[1]));
-    let plain = std::env::var("KLINE_PLAIN").is_ok_and(|v| v == "1");
-    let kind = [
-        ("STD:OBD", Kind::Obd),
-        ("EDIC", Kind::Edic),
-        ("ADS", Kind::Ads),
-    ]
-    .iter()
-    .find(|k| k.0 == w[2]);
-    if let (true, Some(k)) = (plain, kind) {
-        // K-line adapter without own intelligence
-        let mut i = ObdInterface::new(k.1);
-        i.set_line_features(LineFeatures {
-            auto_baud_rate: false,
-            auto_kwp1281: false,
-            ..Default::default()
-        });
-        ed.set_interface(Box::new(i));
-    } else if let Some(i) = iface::from_name(&w[2]) {
-        ed.set_interface(i);
+    let mut settings = Settings::parse(&w[1]);
+    settings.ecu_path = Some(names::dir_name(&w[5]).into());
+    settings.init_for_virtual_jobs = w[4] != "1";
+    let mut interface: Interface = w[2].parse().unwrap_or(Interface::None);
+    if std::env::var("KLINE_PLAIN").is_ok_and(|v| v == "1") {
+        if let Interface::Obd(o) | Interface::Edic(o) | Interface::Ads(o) = &mut interface {
+            // K-line adapter without own intelligence
+            o.features.auto_baud_rate = false;
+            o.features.auto_kwp1281 = false;
+        }
     }
-    ed.no_init_for_vjobs = w[4] == "1";
+    let mut ed = env.open(settings, interface)?;
     let o = out.clone();
     ed.on_error(move |e| o.say(&format!("EVT error {}", e.0)));
     let o = out.clone();
@@ -197,7 +186,6 @@ fn run_case(env: &Environment, w: &[String], out: &Out) -> EdResult<()> {
     let steps = Arc::new(AtomicU64::new(0));
     let s = steps.clone();
     ed.on_abort(move || s.fetch_add(1, Relaxed) >= max);
-    ed.set_config("EcuPath", Some(names::dir_name(&w[5])));
     for job in &w[6..] {
         if let Some(ms) = job.strip_prefix('!').and_then(|t| t.parse().ok()) {
             std::thread::sleep(std::time::Duration::from_millis(ms));

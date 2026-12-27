@@ -3,40 +3,47 @@
 mod adapter;
 mod comm;
 mod elm;
-pub mod enet;
+mod enet;
 mod hsfz;
 mod icom;
 mod line;
-pub mod obd;
+mod obd;
 mod pki;
-pub mod s29;
+mod s29;
 mod tls;
 
+pub use enet::{Authentication, DoIpAddress, Enet, Host, Network, VehicleProtocol};
+pub use line::LineFeatures;
 pub(crate) use obd::LineStore;
+pub use obd::{Obd, Port};
+pub use s29::{CertificateRequest, CertificateSource, Credentials};
 
-use crate::ctx::{Ctx, Live, Log};
+use crate::config::Config;
 use crate::dotnet::{eq_ignore_case, is_white, lower};
 use crate::env::Environment;
-use crate::error::ErrorCode;
+use crate::error::{Error, ErrorCode};
+use crate::log::Log;
 use crate::names;
-use crate::simfile::{SimAddr, SimFile, DEFAULT_VOLTAGE};
+use crate::simfile::{Malformed, SimAddr, SimFile, DEFAULT_VOLTAGE};
 use crate::traps::TrapMask;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
 
 pub(crate) const IFH: fn(u32) -> ErrorCode = ErrorCode::ifh;
 
 /// Why a function of an interface has failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
+pub(crate) enum Failure {
     /// The interpreter decides with the trap mask of the program if this ends the job.
     Code(ErrorCode),
     /// The program has passed a telegram or parameters that are too short for their own structure.
     Malformed,
 }
 
-pub type Result<T, E = Failure> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = Failure> = std::result::Result<T, E>;
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -49,18 +56,38 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+impl From<Malformed> for Failure {
+    fn from(_: Malformed) -> Self {
+        Failure::Malformed
+    }
+}
+
 impl From<ErrorCode> for Failure {
     fn from(c: ErrorCode) -> Self {
         Failure::Code(c)
     }
 }
 
+/// Settings that an interface looks at while it is in use, as programs can change them
+#[derive(Default)]
+pub(crate) struct Live {
+    /// `RetryComm`
+    pub retries: bool,
+    /// `ObdKeepConnectionOpen`; `None` before the end of the process (`EdiabasUnload`)
+    pub keep_open: Option<bool>,
+    /// `SimulationInterfaces`
+    pub simulation_interfaces: String,
+}
+
 /// What an interface knows about the program that uses it.  The interpreter keeps it up to date.
 #[derive(Default)]
-pub struct Session {
-    pub(crate) log: Log,
-    pub(crate) env: Environment,
-    pub(crate) live: Live,
+pub(crate) struct Session {
+    pub log: Log,
+    pub env: Environment,
+    pub live: Live,
+    /// Directory with the simulation files; `None` if a vehicle is used
+    pub simulation: Option<String>,
+    pub sgbd_name: String,
     mask: TrapMask,
     noted: Vec<ErrorCode>,
     /// The error of [`tolerate`](Self::tolerate), which is in the trace already
@@ -68,10 +95,11 @@ pub struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(log: Log, env: Environment) -> Self {
+    pub fn new(log: Log, env: Environment, simulation: Option<String>) -> Self {
         Session {
             log,
             env,
+            simulation,
             ..Default::default()
         }
     }
@@ -114,17 +142,24 @@ impl Session {
 }
 
 /// An EDIABAS interface.
-pub trait EdInterface: Send {
+pub(crate) trait EdInterface: Send {
     fn session(&mut self) -> &mut Session;
     fn sim(&self) -> &Simulation;
     fn sim_mut(&mut self) -> &mut Simulation;
 
-    /// `IfhName` setter
-    fn set_ifh_name(&mut self, _name: &str) {}
-    /// `ComPort` or, for ENET, `RemoteHost`
-    fn set_connection(&mut self, _name: &str) {}
-    /// `Ediabas` setter: reads the interface properties from the configuration
-    fn configure(&mut self, config: &Ctx, session: Session);
+    /// Loads the simulation data of the selected SGBD.  An error does not end the job.
+    fn load_simulation(&mut self) -> Option<ErrorCode> {
+        let s = self.session();
+        let (dir, file) = (s.simulation.clone()?, s.sgbd_name.clone());
+        self.sim_mut().load_sgbd(&dir, &file)
+    }
+
+    fn adapter_info(&mut self) -> AdapterInfo {
+        AdapterInfo::default()
+    }
+    fn ecu_connected(&self) -> bool {
+        false
+    }
 
     fn connect(&mut self) -> Result<()>;
     fn disconnect(&mut self) -> Result<()>;
@@ -170,25 +205,131 @@ pub trait EdInterface: Send {
     fn switch_si_relais(&mut self, _time: u32) {}
 }
 
-/// Creates an interface from its EDIABAS name, like the tools of the original project do.
-pub fn from_name(name: &str) -> Option<Box<dyn EdInterface>> {
-    let parts: Vec<&str> = name.split(':').collect();
-    let is = |i: usize, s: &str| parts.get(i).is_some_and(|p| eq_ignore_case(p, s));
-    let mut iface: Box<dyn EdInterface> = if is(0, "STD") && (is(1, "OBD") || is(1, "OMITEC")) {
-        Box::new(obd::ObdInterface::new(obd::Kind::Obd))
-    } else if is(0, "EDIC") {
-        Box::new(obd::ObdInterface::new(obd::Kind::Edic))
-    } else if is(0, "ADS") {
-        Box::new(obd::ObdInterface::new(obd::Kind::Ads))
-    } else if is(0, "ENET") {
-        Box::new(enet::EnetInterface::new())
-    } else if is(0, "RPLUS") && parts.len() > 1 {
-        Box::new(enet::EnetInterface::new_rplus())
-    } else {
-        return None;
-    };
-    iface.set_ifh_name(name);
-    Some(iface)
+/// `AdapterVersion`, `AdapterSerial` and `AdapterVoltage`: what an adapter with the replacement
+/// firmware tells about itself
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdapterInfo {
+    pub version: Option<i32>,
+    pub serial: Option<Vec<u8>>,
+    /// Battery voltage in V
+    pub voltage: Option<f64>,
+}
+
+/// The interface between the interpreter and the vehicle.
+#[derive(Clone, Debug)]
+pub enum Interface {
+    /// Programs that need an interface fail.
+    None,
+    /// `STD:OBD`
+    Obd(Obd),
+    /// `EDIC`
+    Edic(Obd),
+    /// `ADS`
+    Ads(Obd),
+    /// `ENET`
+    Enet(Enet),
+    /// `RPLUS:<name>`; only a simulation is possible.
+    Rplus(String, Enet),
+}
+
+impl Default for Interface {
+    fn default() -> Self {
+        Interface::Obd(Obd::default())
+    }
+}
+
+impl From<Obd> for Interface {
+    fn from(o: Obd) -> Self {
+        Interface::Obd(o)
+    }
+}
+
+impl From<Enet> for Interface {
+    fn from(e: Enet) -> Self {
+        Interface::Enet(e)
+    }
+}
+
+/// The names of the original, for example `STD:OBD` or `ENET`
+impl FromStr for Interface {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        let parts: Vec<&str> = name.split(':').collect();
+        let is = |i: usize, s: &str| parts.get(i).is_some_and(|p| eq_ignore_case(p, s));
+        Ok(if is(0, "STD") && (is(1, "OBD") || is(1, "OMITEC")) {
+            Interface::Obd(Obd::default())
+        } else if is(0, "EDIC") {
+            Interface::Edic(Obd::default())
+        } else if is(0, "ADS") {
+            Interface::Ads(Obd::default())
+        } else if is(0, "ENET") {
+            Interface::Enet(Enet::default())
+        } else if is(0, "RPLUS") && parts.len() > 1 {
+            let trim = |s: &str| s.trim_matches(is_white).to_string();
+            let mut enet = Enet::default();
+            for p in parts.get(2).unwrap_or(&"").split(';') {
+                if let [k, v] = p.split('=').collect::<Vec<_>>()[..] {
+                    if eq_ignore_case(&trim(k), "RemoteHost") {
+                        enet.host = Host::from(trim(v).as_str());
+                    }
+                }
+            }
+            Interface::Rplus(trim(parts[1]), enet)
+        } else {
+            return Err(Error::invalid("Interface not valid"));
+        })
+    }
+}
+
+impl Interface {
+    /// Passes on the fields that are not at their default.
+    pub(crate) fn write(&self, set: &mut dyn FnMut(&str, String)) -> Result<(), Error> {
+        match self {
+            Interface::Obd(o) | Interface::Edic(o) | Interface::Ads(o) => o.write(set),
+            Interface::Enet(e) => e.write(set),
+            Interface::Rplus(..) | Interface::None => Ok(()),
+        }
+    }
+
+    /// The setting `Port` of a command line: serial port, adapter or address of the vehicle
+    pub fn set_port(&mut self, port: &str) {
+        match self {
+            Interface::Obd(o) | Interface::Edic(o) | Interface::Ads(o) => o.port = port.into(),
+            Interface::Enet(e) => e.host = port.into(),
+            Interface::Rplus(..) | Interface::None => {}
+        }
+    }
+
+    pub(crate) fn create(
+        self,
+        session: Session,
+        config: &Config,
+        ini_file: Option<&str>,
+    ) -> Option<Box<dyn EdInterface>> {
+        use obd::{Kind, ObdInterface};
+        Some(match self {
+            Interface::None => return None,
+            Interface::Obd(o) => Box::new(ObdInterface::new(Kind::Obd, o, session, config)),
+            Interface::Edic(o) => Box::new(ObdInterface::new(Kind::Edic, o, session, config)),
+            Interface::Ads(o) => Box::new(ObdInterface::new(Kind::Ads, o, session, config)),
+            Interface::Enet(e) => {
+                Box::new(enet::EnetInterface::new(None, e, session, config, ini_file))
+            }
+            Interface::Rplus(n, e) => Box::new(enet::EnetInterface::new(
+                Some(n),
+                e,
+                session,
+                config,
+                ini_file,
+            )),
+        })
+    }
+}
+
+/// Times are milliseconds in settings and parameters; there are no negative ones.
+pub(crate) fn millis(ms: i32) -> Duration {
+    Duration::from_millis(ms.max(0) as u64)
 }
 
 /// `TelLengthBmwFast`: telegram length without checksum.  Short telegrams throw in the original.
@@ -211,7 +352,7 @@ pub(crate) fn checksum_sum(b: &[u8]) -> u8 {
 
 /// Simulation state of an interface (the simulation half of `EdInterfaceBase`).
 #[derive(Default)]
-pub struct Simulation {
+pub(crate) struct Simulation {
     interface_file: Option<SimFile>,
     sgbd_file: Option<SimFile>,
     queue: VecDeque<Vec<u8>>,
@@ -224,7 +365,7 @@ impl Simulation {
     /// `LoadInterfaceSimFile`
     pub(crate) fn load_interface(&mut self, s: &mut Session, interface_type: &str) {
         self.unload_interface();
-        let Some(dir) = s.live.simulation() else {
+        let Some(dir) = s.simulation.as_deref() else {
             return;
         };
         let mut names_list: Vec<String> = s
@@ -269,10 +410,12 @@ impl Simulation {
         self.connected = false;
     }
 
-    /// `LoadSgbdSimFile`: an error is returned to be reported, but does not end the job.
-    pub(crate) fn load_sgbd(&mut self, dir: Option<&str>, file: &str) -> Option<ErrorCode> {
+    /// `LoadSgbdSimFile`
+    pub(crate) fn load_sgbd(&mut self, dir: &str, file: &str) -> Option<ErrorCode> {
         self.unload_sgbd();
-        let dir = dir.filter(|_| !file.is_empty())?;
+        if file.is_empty() {
+            return None;
+        }
         let cut = file.len() - names::extension(file).len();
         let path = names::combine(dir, &lower(&format!("{}.sim", &file[..cut])));
         if !Path::new(&path).is_file() {

@@ -1,10 +1,21 @@
 //! `EdSimFile.cs`: recorded ECU answers (`.sim` files).
 
 use crate::dotnet::{ends_with_ignore_case, is_white, upper};
-use crate::iface::{Failure, Result};
 use crate::ini::IniFile;
 
 pub const DEFAULT_VOLTAGE: i32 = 12000;
+
+/// A request is too short for the calculations of the answer that belongs to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Malformed telegram")
+    }
+}
+
+impl std::error::Error for Malformed {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -215,7 +226,7 @@ fn convert(
     input: Option<&[u8]>,
     request: Option<&[u8]>,
     addr: SimAddr,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, Malformed> {
     let mut out: Vec<u8> = Vec::new();
     for (i, item) in items.list.iter().enumerate() {
         let mut v = input.and_then(|d| d.get(i).copied()).unwrap_or(item.value);
@@ -227,7 +238,7 @@ fn convert(
                 (Some(idx), Some(Source::Request)) => match request {
                     Some(r) if r.len() as u64 >= idx as u64 => {
                         // upstream checks `Count < index`, so index == Count throws
-                        Some(*r.get(idx as usize).ok_or(Failure::Malformed)?)
+                        Some(*r.get(idx as usize).ok_or(Malformed)?)
                     }
                     _ => return Ok(None),
                 },
@@ -372,7 +383,11 @@ impl SimFile {
     }
 
     /// `GetResponse`: exact requests are preferred over patterns
-    pub fn response(&mut self, request: &[u8], addr: SimAddr) -> Result<Option<Vec<u8>>> {
+    pub fn response(
+        &mut self,
+        request: &[u8],
+        addr: SimAddr,
+    ) -> Result<Option<Vec<u8>>, Malformed> {
         for exact in [true, false] {
             for r in &mut self.responses {
                 let n = r.request.list.len();
@@ -404,7 +419,7 @@ impl SimFile {
     }
 
     /// `GetKeyBytes`
-    pub fn keybytes(&mut self, addr: SimAddr) -> Result<Option<Vec<u8>>> {
+    pub fn keybytes(&mut self, addr: SimAddr) -> Result<Option<Vec<u8>>, Malformed> {
         match self.key_bytes.iter_mut().find(|r| r.addr == addr.key()) {
             Some(r) => convert(r.advance(), None, None, addr),
             None => Ok(None),

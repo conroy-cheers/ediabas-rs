@@ -1,7 +1,7 @@
 //! Error state of the interpreter: the trap mask of the running program and the last error.
 
-use crate::ctx::Log;
 use crate::error::ErrorCode;
+use crate::log::Log;
 
 /// Insertion order matters: `eerr` raises the first match.
 const BITS: [(ErrorCode, i32); 23] = [

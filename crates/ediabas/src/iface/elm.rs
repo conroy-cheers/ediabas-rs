@@ -6,8 +6,8 @@ use super::comm::lock;
 use super::line::{
     log_failure, sleep_ms, Adapter, Control, Event, LineConfig, LineProtocol, Timeouts,
 };
-use crate::ctx::Log;
 use crate::dotnet::{is_white, parse_f64, starts_with_ignore_case, to_i32_dec};
+use crate::log::Log;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};

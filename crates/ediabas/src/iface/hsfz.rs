@@ -400,12 +400,12 @@ pub(super) struct Detect<'a> {
     /// only answers of this host
     pub filter: Option<Ipv4Addr>,
     /// `HostIdentService`
-    pub ident_host: &'a str,
+    pub ident_host: Option<Ipv4Addr>,
     /// adapter selection after `auto`
     pub adapters: String,
     pub ident_port: u16,
-    pub doip_port: i32,
-    pub gateway: i32,
+    pub doip_port: u16,
+    pub gateway: u16,
     pub diag_filter: Option<i32>,
     pub doip_filter: Option<i32>,
     pub ssl_filter: Option<i32>,
@@ -488,7 +488,7 @@ impl Detect<'_> {
                         one("ident", self.ident_port, &IDENT_REQ)?;
                     }
                     if self.doip {
-                        one("DoIp ident", self.doip_port as u16, &DOIP_IDENT_REQ)?;
+                        one("DoIp ident", self.doip_port, &DOIP_IDENT_REQ)?;
                     }
                     one("SvrLoc", SRV_LOC_PORT, &SRV_LOC_REQ)
                 })();
@@ -499,10 +499,7 @@ impl Detect<'_> {
             }
             return sent;
         }
-        let Some(host) = self
-            .filter
-            .or_else(|| super::enet::parse_ip(self.ident_host))
-        else {
+        let Some(host) = self.filter.or(self.ident_host) else {
             log("Broadcast failed, Exception: An invalid IP address was specified.".into());
             return false;
         };
@@ -527,7 +524,7 @@ impl Detect<'_> {
                 "DoIp ident",
                 "DoIp ident",
                 "DoIp ident broadcast",
-                self.doip_port as u16,
+                self.doip_port,
                 &DOIP_IDENT_REQ,
             );
         }
@@ -561,14 +558,14 @@ impl Detect<'_> {
                 .into_iter()
                 .collect();
         }
-        if from.port() as i32 == self.doip_port {
+        if from.port() == self.doip_port {
             const MIN: usize = 17 + 2 + 6 + 6 + 2;
             let ok = b.len() >= 8 + MIN
                 && b.starts_with(&[DOIP_VERSION, !DOIP_VERSION, 0x00, 0x04])
                 && {
                     let payload = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
                     let gateway = u16::from_be_bytes([b[25], b[26]]) as i32;
-                    payload >= MIN && (gateway == self.gateway || self.gateway == 0xFFFF)
+                    payload >= MIN && (gateway == self.gateway as i32 || self.gateway == 0xFFFF)
                 };
             return ok
                 .then(|| Conn::new(ConnType::DirectDoIp, ip).with_vin(&b[8..25]))

@@ -1,25 +1,25 @@
 //! An EDIABAS instance: selection of the SGBD and execution of its jobs (`EdiabasNet.cs`).
 
-use crate::ctx::{hex_list, Ctx, LogLevel, VariantInfo};
+use crate::config::Config;
 use crate::dotnet::{cp1252_decode, cp1252_encode, eq_ignore_case, lower, upper, FloatCast};
 use crate::env::Environment;
 use crate::error::{Error, ErrorCode, Fault, FileError, Location, ProgramError, Result};
 use crate::format::{string_to_value, ResultData, ResultType, Value};
-use crate::iface::{self, EdInterface, Failure, Session};
-use crate::ini::IniFile;
+use crate::iface::{self, AdapterInfo, EdInterface, Failure, Interface, Session};
 use crate::job::{Args, Ecu, Request};
+use crate::log::{hex_list, Log, LogLevel};
 use crate::names::{self, combine, file_stem, FileNames, GRP_EXT, PRG_EXT};
 use crate::program::{self, JobInfo, Loaded, Program, TableSet, JOB_EXIT, JOB_IDENT, JOB_INIT};
 use crate::results::{ResultSet, Results};
+use crate::settings::{Settings, Sources};
 use crate::traps::Traps;
 use crate::vjobs;
 use crate::vm::Machine;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// EDIABAS version reported by this library.
-pub const EDIABAS_VERSION: &str = "7.7.3";
 /// BIP version supported by the interpreter (`EdiabasVersion` in BCD-like form)
 const BIP_VERSION: i64 = 0x07_07_03;
 
@@ -170,11 +170,35 @@ impl Default for Run {
 type ProgressFn = Box<dyn FnMut(i32, &str) + Send>;
 type AbortFn = Box<dyn FnMut() -> bool + Send>;
 
+/// The variant of a control unit that a group file has identified
+struct Variant {
+    name: String,
+    family: String,
+}
+
+/// The selected SGBD
+#[derive(Default)]
+struct Selection {
+    /// `SgbdFileName`
+    file: String,
+    group: String,
+    family: String,
+    /// Another file was selected than the one that is loaded.
+    changed: bool,
+    /// The name that was resolved last, empty after an error
+    resolved: String,
+    /// Known results of group files
+    variants: HashMap<String, Variant>,
+}
+
 /// An EDIABAS instance: settings, the interface to the vehicle and the interpreter.
 ///
 /// [`load`](Self::load) selects the SGBD of a control unit, whose jobs can then be run.
 pub struct Ediabas {
-    pub(crate) ctx: Ctx,
+    pub(crate) env: Environment,
+    pub(crate) config: Config,
+    pub(crate) log: Log,
+    sgbd: Selection,
     pub(crate) traps: Traps,
     pub(crate) iface: Option<Box<dyn EdInterface>>,
     pub(crate) vm: Machine,
@@ -186,185 +210,81 @@ pub struct Ediabas {
     published: Option<Results>,
 
     pub(crate) file_names: FileNames,
-    /// Conversion of out-of-range floating point numbers, see [`FloatCast`].
-    pub float_cast: FloatCast,
-    /// `NoInitForVJobs`: virtual jobs do not run INITIALISIERUNG
-    pub no_init_for_vjobs: bool,
+    pub(crate) float_cast: FloatCast,
+    init_for_virtual_jobs: bool,
     pub(crate) clock: Box<dyn Fn() -> chrono::NaiveDateTime + Send>,
     pub(crate) sleep: Box<dyn FnMut(Duration) + Send>,
     progress_fn: Option<ProgressFn>,
     abort_fn: Option<AbortFn>,
-
-    group_name: String,
-    family_name: String,
 }
 
-/// Reads `/configuration/appSettings/add` entries.
-fn read_xml_settings(text: &str) -> Option<Vec<(String, String)>> {
-    let opt = roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = roxmltree::Document::parse_with_options(text, opt).ok()?;
-    let named = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
-    let root = Some(doc.root_element()).filter(|n| named(n, "configuration"));
-    let settings = root.and_then(|r| r.children().find(|n| named(n, "appSettings")));
-    Some(settings.map_or(Vec::new(), |s| {
-        s.children()
-            .filter(|n| n.is_element() && eq_ignore_case(n.tag_name().name(), "add"))
-            .filter_map(|n| {
-                Some((
-                    n.attribute("key")?.to_string(),
-                    n.attribute("value")?.to_string(),
-                ))
-            })
-            .collect()
-    }))
+impl Environment {
+    /// Creates an instance that shares memory and connections with the others of this environment.
+    ///
+    /// ```
+    /// use ediabas::{Environment, Obd, Port, Settings};
+    ///
+    /// let settings = Settings {
+    ///     ecu_path: Some("/path/to/ecu".into()),
+    ///     ..Default::default()
+    /// };
+    /// let mut ed = Environment::new().open(settings, Obd::new(Port::Serial("/dev/ttyUSB0".into())))?;
+    /// # Ok::<(), ediabas::Error>(())
+    /// ```
+    pub fn open(&self, settings: Settings, interface: impl Into<Interface>) -> Result<Ediabas> {
+        Ediabas::open(self, settings, interface.into())
+    }
 }
 
 impl Ediabas {
-    /// `config` is either a list `key=value;key=value` or `@` and the path of a configuration file.
-    pub fn new(env: &Environment, config: Option<&str>) -> Self {
-        let ctx = Ctx::new(env);
-        let mut e = Ediabas {
-            traps: Traps::new(ctx.trace()),
-            ctx,
-            iface: None,
+    fn open(env: &Environment, settings: Settings, interface: Interface) -> Result<Self> {
+        let Sources {
+            mut config,
+            ini_file,
+            report,
+        } = Sources::read(&settings)?;
+        interface.write(&mut |name, value| config.set(name, Some(&value)))?;
+        let log = Log::new(env);
+        config.start(log.clone(), settings.trace.info);
+        for line in report {
+            log.ifh(|| line);
+        }
+        let simulation = config.simulation_path().map(String::from);
+        let session = Session::new(log.clone(), env.clone(), simulation);
+        let iface = interface.create(session, &config, ini_file.as_deref());
+        if let Some(i) = &iface {
+            config.set("Interface", Some(&i.interface_name()));
+            config.set("IfhVersion", Some(i.interface_ver_name()));
+        }
+        Ok(Ediabas {
+            env: env.clone(),
+            config,
+            traps: Traps::new(log.clone()),
+            log,
+            iface,
+            sgbd: Selection::default(),
             vm: Machine::new(),
             job: Run::default(),
             inputs: Inputs::default(),
             loaded: None,
             base: None,
             published: None,
-            file_names: FileNames::Plain,
-            float_cast: FloatCast::default(),
-            no_init_for_vjobs: false,
+            file_names: settings.file_names,
+            float_cast: settings.float_cast,
+            init_for_virtual_jobs: settings.init_for_virtual_jobs,
             clock: Box::new(|| chrono::Local::now().naive_local()),
             sleep: Box::new(std::thread::sleep),
             progress_fn: None,
             abort_fn: None,
-            group_name: String::new(),
-            family_name: String::new(),
-        };
-        e.init_config(config);
-        e
-    }
-
-    fn init_config(&mut self, config: Option<&str>) {
-        for (k, v) in [
-            ("EdiabasVersion", EDIABAS_VERSION),
-            ("Simulation", "0"),
-            ("BipDebugLevel", "0"),
-            ("ApiTrace", "0"),
-            ("IfhTrace", "0"),
-            ("TraceBuffering", "0"),
-            ("IfhTraceBuffering", "1"),
-            ("AppendTrace", "0"),
-            ("LockTrace", "0"),
-            ("CompatMode", "1"),
-            ("UbattHandling", "0"),
-            ("IgnitionHandling", "0"),
-            ("ClampHandling", "0"),
-            ("RetryComm", "1"),
-            ("SystemResults", "1"),
-            ("TaskPriority", "0"),
-            ("EdicApiHandle", "0"),
-        ] {
-            self.ctx.set_config(k, Some(v));
-        }
-        let dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| Some(p.parent()?.to_str()?.to_string()))
-            .unwrap_or_default();
-        self.ctx.set_config("EcuPath", Some(&dir));
-        let config = config.unwrap_or("");
-        let file = config.strip_prefix('@');
-        let config_file = file.map_or_else(|| combine(&dir, "EdiabasLib.config"), String::from);
-        let mut log = Vec::new();
-        let ini = combine(&dir, "EDIABAS.INI");
-        if Path::new(&ini).is_file() {
-            self.read_ini_settings(&ini, &mut log);
-            self.ctx.ini_file = Some(ini);
-        }
-        if Path::new(&config_file).is_file() {
-            if let Some(list) = std::fs::read_to_string(&config_file)
-                .ok()
-                .and_then(|t| read_xml_settings(t.trim_start_matches('\u{FEFF}')))
-            {
-                self.ctx
-                    .set_config("EdiabasIniPath", Some(names::dir_name(&config_file)));
-                for (k, v) in list {
-                    log.push(format!(
-                        "ReadAllSettingsProperties: Property={k}, Value={v}"
-                    ));
-                    self.ctx.set_config(&k, Some(&v));
-                }
-            }
-        }
-        self.ctx.ecu_path_default = self.ctx.ecu_path.clone();
-        if self.ctx.config_value("LockTrace") != 0 {
-            self.ctx.lock_trace = true;
-        }
-        if file.is_none() {
-            for word in config.split(';') {
-                if let Some((k, v)) = word.split_once('=') {
-                    self.ctx.set_config(k, Some(v));
-                }
-            }
-        }
-        self.ctx
-            .log(LogLevel::Ifh, || format!("EDIABAS assembly path: '{dir}'"));
-        if let Some(i) = self.ctx.ini_file.clone() {
-            self.ctx
-                .log(LogLevel::Ifh, || format!("EDIABAS ini file: '{i}'"));
-        }
-        if !config_file.is_empty() {
-            self.ctx.log(LogLevel::Ifh, || {
-                format!("EDIABAS config file: '{config_file}'")
-            });
-        }
-        for l in log {
-            self.ctx.log(LogLevel::Ifh, || l);
-        }
-    }
-
-    /// `ReadIniSettings`
-    fn read_ini_settings(&mut self, path: &str, log: &mut Vec<String>) {
-        let Ok(ini) = IniFile::load(path) else { return };
-        for p in [
-            "Interface",
-            "EcuPath",
-            "ApiTrace",
-            "IfhTrace",
-            "TraceBuffering",
-        ] {
-            let v = ini.get("Configuration", p).unwrap_or("");
-            if !v.is_empty() {
-                log.push(format!("SetConfigPropertyFromIni: Property={p}, Value={v}"));
-                self.ctx.set_config(p, Some(v));
-            }
-        }
+        })
     }
 
     // ---- settings ------------------------------------------------------------------------------
 
-    /// `EdInterfaceClass` setter
-    pub fn set_interface(&mut self, mut iface: Box<dyn EdInterface>) {
-        let session = Session::new(self.ctx.trace(), self.ctx.env.clone());
-        iface.configure(&self.ctx, session);
-        self.ctx
-            .set_config("Interface", Some(&iface.interface_name()));
-        self.ctx
-            .set_config("IfhVersion", Some(iface.interface_ver_name()));
-        self.iface = Some(iface);
-        self.ctx.live_changed = true;
-    }
-
     /// The interface after it has been told about changed settings
     pub(crate) fn iface(&mut self) -> Option<&mut (dyn EdInterface + 'static)> {
         let i = self.iface.as_deref_mut()?;
-        let live = self.ctx.live_changed.then(|| self.ctx.live());
-        i.session().update(self.traps.mask, live);
+        i.session().update(self.traps.mask, self.config.live());
         Some(i)
     }
 
@@ -393,25 +313,20 @@ impl Ediabas {
         }
     }
 
-    pub fn interface_mut(&mut self) -> Option<&mut (dyn EdInterface + 'static)> {
-        self.iface.as_deref_mut()
+    /// Text of a setting, also of one that a program has stored
+    pub fn setting(&self, name: &str) -> Option<&str> {
+        self.config.get(name)
     }
 
-    pub fn interface(&self) -> Option<&dyn EdInterface> {
-        self.iface.as_deref()
+    /// Details of an adapter, if it is connected and has the replacement firmware
+    pub fn adapter_info(&mut self) -> AdapterInfo {
+        let i = self.iface.as_mut();
+        i.map_or_else(AdapterInfo::default, |i| i.adapter_info())
     }
 
-    pub fn config(&self, name: &str) -> Option<&str> {
-        self.ctx.config(name)
-    }
-
-    pub fn set_config(&mut self, name: &str, value: Option<&str>) {
-        self.ctx.set_config(name, value);
-    }
-
-    /// Configuration and trace file.
-    pub fn ctx(&mut self) -> &mut Ctx {
-        &mut self.ctx
+    /// Is the connection to a control unit established?  Always `false` with Ethernet.
+    pub fn ecu_connected(&self) -> bool {
+        self.iface.as_ref().is_some_and(|i| i.ecu_connected())
     }
 
     /// Called for every error that is raised by a job
@@ -439,11 +354,6 @@ impl Ediabas {
         self.sleep = Box::new(f);
     }
 
-    /// `EnableFileNameEncoding` and `EncodeFileNameKey`
-    pub fn set_file_names(&mut self, names: FileNames) {
-        self.file_names = names;
-    }
-
     // ---- jobs ----------------------------------------------------------------------------------
 
     /// Selects the SGBD of a control unit.  A group file is resolved by its identification job.
@@ -462,11 +372,11 @@ impl Ediabas {
         ] {
             match args {
                 Args::Text(list) if !list.is_empty() => self
-                    .ctx
-                    .log(LogLevel::Ifh, || format!("{name}: '{}'", list.join(";"))),
+                    .log
+                    .write(LogLevel::Ifh, || format!("{name}: '{}'", list.join(";"))),
                 Args::Binary(b) if !b.is_empty() => {
                     let name = name.replace("String", "Binary");
-                    self.ctx.log_data(LogLevel::Ifh, b, &name);
+                    self.log.data(b, &name);
                 }
                 _ => {}
             }
@@ -500,22 +410,29 @@ impl Ediabas {
 
     /// The selected group file, empty if the SGBD was selected directly
     pub fn group_name(&self) -> &str {
-        &self.group_name
+        &self.sgbd.group
     }
 
     pub fn family_name(&self) -> &str {
-        &self.family_name
+        &self.sgbd.family
     }
 
     pub fn sgbd_file_name(&self) -> &str {
-        &self.ctx.sgbd_name
+        &self.sgbd.file
     }
 
     fn set_sgbd_file_name(&mut self, name: String) {
-        if !eq_ignore_case(&self.ctx.sgbd_name, &name) {
-            self.ctx.close_sgbd = true;
-            self.ctx.live_changed = true;
-            self.ctx.sgbd_name = name;
+        if !eq_ignore_case(&self.sgbd.file, &name) {
+            self.sgbd.changed = true;
+            self.sgbd.file = name;
+            self.tell_sgbd();
+        }
+    }
+
+    /// The interface looks for simulation data by the name of the SGBD.
+    fn tell_sgbd(&mut self) {
+        if let Some(i) = &mut self.iface {
+            i.session().sgbd_name.clone_from(&self.sgbd.file);
         }
     }
 
@@ -574,43 +491,37 @@ impl Ediabas {
 
     /// Opens the selected SGBD, after closing another one.
     pub(crate) fn open_sgbd(&mut self) -> Result<&mut Loaded> {
-        if self.ctx.close_sgbd {
-            self.ctx.close_sgbd = false;
+        if std::mem::take(&mut self.sgbd.changed) {
             self.close_sgbd()?;
         }
         if self.loaded.as_ref().is_none_or(|l| l.closed) {
             let loaded = self.read_sgbd()?;
             self.loaded = Some(loaded);
-            if self.ctx.simulation {
-                let error = self.iface().and_then(|i| {
-                    let live = i.session().live.clone();
-                    i.sim_mut().load_sgbd(live.simulation(), &live.sgbd_name)
-                });
-                if let Some(e) = error {
-                    // the job starts nevertheless
-                    let _ = self.traps.report(e);
-                }
+            if let Some(e) = self.iface.as_mut().and_then(|i| i.load_simulation()) {
+                // the job starts nevertheless
+                let _ = self.traps.report(e);
             }
         }
         self.loaded.as_mut().ok_or(Error::NotInitialized)
     }
 
     fn read_sgbd(&mut self) -> Result<Loaded> {
-        let path = combine(&self.ctx.ecu_path, &self.ctx.sgbd_name);
+        let path = combine(self.config.ecu_path(), &self.sgbd.file);
         let Some(f) = Program::open(&path, &self.file_names) else {
-            self.ctx.log(LogLevel::Error, || {
+            self.log.write(LogLevel::Error, || {
                 format!("OpenSgbdFs file not found: {path}")
             });
             return Err(Error::file(path, FileError::NotFound));
         };
         let base = |name: &str| {
-            let path = combine(&self.ctx.ecu_path, &(lower(name) + PRG_EXT));
+            let path = combine(self.config.ecu_path(), &(lower(name) + PRG_EXT));
             let jobs = match Program::open(&path, &self.file_names) {
                 Some(b) => program::read_jobs(&b, Some(name)).map_err(|e| e.to_string()),
                 None => Err(format!("file not found: {path}")),
             };
             jobs.unwrap_or_else(|e| {
-                self.ctx.log(LogLevel::Error, || format!("ReadAllJobs {e}"));
+                self.log
+                    .write(LogLevel::Error, || format!("ReadAllJobs {e}"));
                 Vec::new()
             })
         };
@@ -648,7 +559,7 @@ impl Ediabas {
                 .then_some(p)
         };
         let Some(path) = exists(PRG_EXT).or_else(|| exists(GRP_EXT)) else {
-            self.ctx.log(LogLevel::Error, || {
+            self.log.write(LogLevel::Error, || {
                 format!("GetFileType file not found: '{file}'")
             });
             return Err(Error::file(file, FileError::NotFound));
@@ -657,9 +568,9 @@ impl Ediabas {
             .ok_or(FileError::Unreadable)
             .and_then(|f| program::file_type(&f));
         r.map_err(|e| {
-            self.ctx
-                .log(LogLevel::Error, || format!("GetFileType Exception: '{e}'"));
-            self.ctx.log(LogLevel::Error, || {
+            self.log
+                .write(LogLevel::Error, || format!("GetFileType Exception: '{e}'"));
+            self.log.write(LogLevel::Error, || {
                 format!("GetFileType file not found: '{file}'->'{path}'")
             });
             Error::file(path, e)
@@ -668,63 +579,64 @@ impl Ediabas {
 
     /// `ResolveSgbdFile`: selects an SGBD; group files are resolved by running their identification
     fn resolve_sgbd_file(&mut self, file: &str) -> Result<()> {
-        self.ctx
-            .log(LogLevel::Info, || format!("ResolveSgbdFile: '{file}'"));
+        self.log
+            .write(LogLevel::Info, || format!("ResolveSgbdFile: '{file}'"));
         let stem = lower(file_stem(file));
         if std::mem::take(&mut self.traps.occurred) {
-            self.ctx.resolve_last.clear();
+            self.sgbd.resolved.clear();
         }
-        if self.ctx.resolve_last != stem {
+        if self.sgbd.resolved != stem {
             if let Err(e) = self.resolve(file, &stem) {
-                self.ctx
-                    .log(LogLevel::Info, || format!("ResolveSgbdFile Exception: {e}"));
-                self.group_name.clear();
-                self.family_name.clear();
-                self.ctx.sgbd_name.clear();
-                self.ctx.resolve_last.clear();
+                self.log
+                    .write(LogLevel::Info, || format!("ResolveSgbdFile Exception: {e}"));
+                self.sgbd.group.clear();
+                self.sgbd.family.clear();
+                self.sgbd.file.clear();
+                self.sgbd.resolved.clear();
+                self.tell_sgbd();
                 return Err(e);
             }
         }
-        let name = self.ctx.sgbd_name.clone();
-        self.ctx.log(LogLevel::Info, || {
+        let name = self.sgbd.file.clone();
+        self.log.write(LogLevel::Info, || {
             format!("ResolveSgbdFile resolved: '{name}'")
         });
-        self.ctx.resolve_last = stem;
+        self.sgbd.resolved = stem;
         self.traps.occurred = false;
         Ok(())
     }
 
     fn resolve(&mut self, file: &str, stem: &str) -> Result<()> {
-        let path = combine(&self.ctx.ecu_path, file);
+        let path = combine(self.config.ecu_path(), file);
         if self.file_type(&path)? != 0 {
-            self.group_name.clear();
-            self.family_name.clear();
+            self.sgbd.group.clear();
+            self.sgbd.family.clear();
             self.set_sgbd_file_name(format!("{stem}{PRG_EXT}"));
             return Ok(());
         }
-        let (variant, family) = match self.ctx.group_mapping.get(stem) {
-            Some(v) if !v.variant.is_empty() => (v.variant.clone(), v.family.clone()),
+        let (variant, family) = match self.sgbd.variants.get(stem) {
+            Some(v) => (v.name.clone(), v.family.clone()),
             _ => {
                 self.set_sgbd_file_name(format!("{stem}{GRP_EXT}"));
                 let (variant, family) = self.ident_job()?;
                 let variant = lower(&variant);
                 if variant.is_empty() {
-                    self.ctx.log(LogLevel::Error, || {
+                    self.log.write(LogLevel::Error, || {
                         "ResolveSgbdFile: No variant found".into()
                     });
                     return Err(Error::NoVariant { group: stem.into() });
                 }
                 // the original remembers the file name instead of the family
-                let info = VariantInfo {
-                    variant: variant.clone(),
+                let known = Variant {
+                    name: variant.clone(),
                     family: file.to_string(),
                 };
-                self.ctx.group_mapping.insert(stem.to_string(), info);
+                self.sgbd.variants.insert(stem.to_string(), known);
                 (variant, lower(&family))
             }
         };
-        self.group_name = stem.to_string();
-        self.family_name = family;
+        self.sgbd.group = stem.to_string();
+        self.sgbd.family = family;
         self.set_sgbd_file_name(format!("{variant}{PRG_EXT}"));
         Ok(())
     }
@@ -753,8 +665,8 @@ impl Ediabas {
     fn init_job(&mut self) -> Result<()> {
         self.as_std_job(|e| {
             if let Err(x) = e.run_job(JOB_INIT, true) {
-                e.ctx
-                    .log(LogLevel::Error, || format!("executeInitJob Exception: {x}"));
+                e.log
+                    .write(LogLevel::Error, || format!("executeInitJob Exception: {x}"));
                 e.close_sgbd()?;
                 return Err(x);
             }
@@ -762,11 +674,11 @@ impl Ediabas {
                 if let Some(l) = &mut e.loaded {
                     l.initialized = true;
                 }
-                e.ctx.log(LogLevel::Info, || "executeInitJob ok".into());
+                e.log.write(LogLevel::Info, || "executeInitJob ok".into());
                 return Ok(());
             }
-            e.ctx
-                .log(LogLevel::Error, || "executeInitJob failed".into());
+            e.log
+                .write(LogLevel::Error, || "executeInitJob failed".into());
             e.close_sgbd()?;
             Ok(e.traps.report(ErrorCode::sys(10))?)
         })
@@ -781,8 +693,8 @@ impl Ediabas {
         let r = self.as_std_job(|e| {
             e.traps.exit_job = true;
             e.run_job(JOB_EXIT, false).map_err(|x| {
-                e.ctx
-                    .log(LogLevel::Error, || format!("ExecuteExitJob Exception: {x}"));
+                e.log
+                    .write(LogLevel::Error, || format!("ExecuteExitJob Exception: {x}"));
                 x
             })
         });
@@ -794,7 +706,7 @@ impl Ediabas {
     fn ident_job(&mut self) -> Result<(String, String)> {
         self.as_std_job(|e| {
             e.run_job(JOB_IDENT, false).map_err(|x| {
-                e.ctx.log(LogLevel::Error, || {
+                e.log.write(LogLevel::Error, || {
                     format!("executeIdentJob Exception: {x}")
                 });
                 x
@@ -807,16 +719,16 @@ impl Ediabas {
             };
             let (family, variant) = (text("FAMILIE")?, text("VARIANTE")?);
             if let Some(f) = &family {
-                e.ctx
-                    .log(LogLevel::Info, || format!("executeIdentJob family: {f}"));
+                e.log
+                    .write(LogLevel::Info, || format!("executeIdentJob family: {f}"));
             }
             match &variant {
                 Some(v) => e
-                    .ctx
-                    .log(LogLevel::Info, || format!("executeIdentJob ok: {v}")),
+                    .log
+                    .write(LogLevel::Info, || format!("executeIdentJob ok: {v}")),
                 None => e
-                    .ctx
-                    .log(LogLevel::Error, || "executeIdentJob failed".into()),
+                    .log
+                    .write(LogLevel::Error, || "executeIdentJob failed".into()),
             }
             Ok((variant.unwrap_or_default(), family.unwrap_or_default()))
         })
@@ -826,15 +738,15 @@ impl Ediabas {
 
     /// `ExecuteJobPrivate(jobName, recursive)`
     fn run_job(&mut self, name: &str, recursive: bool) -> Result<()> {
-        if self.ctx.log_enabled(LogLevel::Ifh) {
-            let (args, sgbd) = (self.inputs.active().to_string(), &self.ctx.sgbd_name);
+        if self.log.enabled(LogLevel::Ifh) {
+            let (args, sgbd) = (self.inputs.active().to_string(), &self.sgbd.file);
             let text = format!("executeJob('{sgbd}'): '{name}' {args}");
-            self.ctx.log(LogLevel::Ifh, || text);
+            self.log.write(LogLevel::Ifh, || text);
         }
         let l = self.open_sgbd()?;
         let bip = l.version.bip;
         let (program, job) = (l.program.clone(), l.jobs.get(name).cloned());
-        self.ctx.log(LogLevel::Info, || {
+        self.log.write(LogLevel::Info, || {
             format!("Version BIP={bip:08X}, EDIABAS={bip:08X}")
         });
         if bip > BIP_VERSION {
@@ -850,19 +762,19 @@ impl Ediabas {
                 None => self.interpret(&program, &job, recursive)?,
             },
         }
-        self.ctx
-            .log(LogLevel::Info, || "executeJob successfull".into());
+        self.log
+            .write(LogLevel::Info, || "executeJob successfull".into());
         Ok(())
     }
 
     fn run_inherited(&mut self, base: &str, job: &JobInfo, recursive: bool) -> Result<()> {
-        let path = combine(&self.ctx.ecu_path, &(lower(base) + PRG_EXT));
+        let path = combine(self.config.ecu_path(), &(lower(base) + PRG_EXT));
         let r = match Program::open(&path, &self.file_names) {
             None => Err(Error::file(path.clone(), FileError::BaseNotFound)),
             Some(f) => {
                 self.base = Some(f.clone());
                 self.interpret(&f, job, recursive).map_err(|e| {
-                    self.ctx.log(LogLevel::Error, || {
+                    self.log.write(LogLevel::Error, || {
                         format!("executeJob base job exception: {e}")
                     });
                     e
@@ -872,7 +784,7 @@ impl Ediabas {
         self.close_table_file();
         self.base = None;
         if r.is_err() {
-            self.ctx.log(LogLevel::Error, || {
+            self.log.write(LogLevel::Error, || {
                 format!("ExecuteJobPrivate file not found: {path}")
             });
         }
@@ -891,15 +803,15 @@ impl Ediabas {
         self.cancel_transmission(false);
         self.published = None;
         self.job = Run::default();
-        let stem = file_stem(&self.ctx.sgbd_name).to_string();
-        self.ctx.set_config("BipEcuFile", Some(&stem));
+        let stem = file_stem(&self.sgbd.file).to_string();
+        self.config.set("BipEcuFile", Some(&stem));
         self.traps.reset();
         self.vm.start(job.offset, job.array_size);
 
         let r = self.interpret_loop(program, job);
         if let Err(e) = &r {
-            self.ctx
-                .log(LogLevel::Error, || format!("executeJob Exception: {e}"));
+            self.log
+                .write(LogLevel::Error, || format!("executeJob Exception: {e}"));
         }
         self.close_table_file();
         self.job.files = Default::default();
@@ -944,32 +856,27 @@ impl Ediabas {
         let mut sets = vec![system];
         sets.append(&mut self.job.sets);
         self.published = Some(Results::new(sets));
-        self.ctx.set_config("BipEcuFile", None);
+        self.config.set("BipEcuFile", None);
     }
 
     /// `CreateSystemResultDict`
     fn system_results(&mut self, job: &str, base: Option<&str>, count: usize) -> ResultSet {
         let sim = self.iface().and_then(|i| {
-            let active = i.session().live.simulation().is_some();
+            let active = i.session().simulation.is_some();
             active.then(|| i.sim().status())
         });
-        let stem = file_stem(&self.ctx.sgbd_name);
+        let stem = file_stem(&self.sgbd.file);
         let mut set = ResultSet::new();
         let mut add = |r: ResultData| {
             set.insert(r.name.clone(), r);
         };
         add(ResultData::str("VARIANTE", upper(stem)));
-        add(ResultData::str("GRUPPE", lower(&self.group_name)));
-        add(ResultData::str("FAMILIE", lower(&self.family_name)));
+        add(ResultData::str("GRUPPE", lower(&self.sgbd.group)));
+        add(ResultData::str("FAMILIE", lower(&self.sgbd.family)));
         add(ResultData::str("OBJECT", base.unwrap_or(stem)));
         add(ResultData::str("JOBNAME", job));
         add(ResultData::int(ResultType::W, "SAETZE", count as i64));
-        if self
-            .ctx
-            .config("SystemResults")
-            .map_or(0, |v| string_to_value(v).0)
-            != 0
-        {
+        if self.config.value("SystemResults") == Some(true) {
             add(ResultData::str("JOBSTATUS", self.job.status.clone()));
             let none = [
                 "UBATTCURRENT",
@@ -990,22 +897,22 @@ impl Ediabas {
 
     /// `ExecuteVJob`
     fn run_vjob(&mut self, name: &str) -> Result<()> {
-        if !self.initialized() && !self.no_init_for_vjobs {
+        if !self.initialized() && self.init_for_virtual_jobs {
             self.init_job()?;
         }
         self.job.sets.clear();
         self.published = None;
-        let stem = file_stem(&self.ctx.sgbd_name).to_string();
-        self.ctx.set_config("BipEcuFile", Some(&stem));
+        let stem = file_stem(&self.sgbd.file).to_string();
+        self.config.set("BipEcuFile", Some(&stem));
         let arg = self.inputs.active().strings.first();
         let r = match &mut self.loaded {
             Some(l) => vjobs::run(l, name, arg.map(String::as_str), &mut self.job.sets)
-                .map_err(|e| Error::file(self.ctx.sgbd_name.clone(), e)),
+                .map_err(|e| Error::file(self.sgbd.file.clone(), e)),
             None => Err(Error::NotInitialized),
         };
         if let Err(e) = &r {
-            self.ctx
-                .log(LogLevel::Error, || format!("executeVJob Exception: {e}"));
+            self.log
+                .write(LogLevel::Error, || format!("executeVJob Exception: {e}"));
         }
         self.publish_results(name, None);
         r
@@ -1020,6 +927,6 @@ impl Drop for Ediabas {
         if self.iface.is_some() {
             let _ = self.call(|i| i.disconnect());
         }
-        self.ctx.close_log();
+        self.log.close();
     }
 }

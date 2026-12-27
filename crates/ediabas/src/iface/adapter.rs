@@ -7,8 +7,8 @@ use super::line::{
     log_failure, sleep_ms, Adapter, Control, LineConfig, LineProtocol, SerialLine, Timeouts,
     BAUD_AUTO, CAN_BUS_CHECK, CAN_DISCONNECT,
 };
-use crate::ctx::Log;
 use crate::dotnet::{format_custom, is_white, pad, starts_with_ignore_case, to_i32_dec};
+use crate::log::Log;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
@@ -346,7 +346,7 @@ pub(crate) struct CustomAdapter<T> {
     log: Log,
     control: Arc<Control>,
     port: String,
-    keep_open: Option<i32>,
+    keep_open: Option<bool>,
     raw: bool,
     cur: LineConfig,
     /// The configuration that the adapter has got with a telegram
@@ -1085,7 +1085,7 @@ impl<T: Io> Adapter for CustomAdapter<T> {
     fn attach(&mut self, log: Log) {
         self.log = log;
     }
-    fn set_keep_open(&mut self, keep: Option<i32>) {
+    fn set_keep_open(&mut self, keep: Option<bool>) {
         self.keep_open = keep;
     }
 
@@ -1095,8 +1095,9 @@ impl<T: Io> Adapter for CustomAdapter<T> {
 
     fn disconnect(&mut self) -> bool {
         if let Some(keep) = self.keep_open {
-            self.log.ifh(|| format!("ObdKeepConnectionOpen: {keep}"));
-            if keep != 0 {
+            self.log
+                .ifh(|| format!("ObdKeepConnectionOpen: {}", keep as i32));
+            if keep {
                 return true;
             }
         }

@@ -4,8 +4,8 @@
 
 use ediabas::dotnet::{cp1252_encode, eq_ignore_case, format_custom, format_f64, FloatCast};
 use ediabas::{
-    format_result, iface, names, Ediabas, Environment, ErrorCode, Request, ResultData, ResultType,
-    Results, Value,
+    format_result, names, Environment, ErrorCode, Request, ResultData, ResultType, Results,
+    Settings, Value, EDIABAS_VERSION,
 };
 use std::cmp::Ordering;
 use std::fs::File;
@@ -280,17 +280,19 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
     if o.jobs.is_empty() {
         return stop("No jobs specified");
     }
-    out.line(&format!("API Version: {}", ediabas::EDIABAS_VERSION));
+    out.line(&format!("API Version: {}", EDIABAS_VERSION));
 
-    let mut ed = Ediabas::new(&Environment::new(), o.cfg.as_deref());
-    if o.ifh.is_empty() {
-        o.ifh = ed.config("Interface").unwrap_or_default().to_string();
-    }
-    let Some(interface) = iface::from_name(if o.ifh.is_empty() { "STD:OBD" } else { &o.ifh })
-    else {
-        return stop("Interface not valid");
+    let mut settings = Settings::parse(o.cfg.as_deref().unwrap_or_default());
+    settings.ecu_path = Some(names::dir_name(&o.sgbd).into());
+    let mut interface = if o.ifh.is_empty() {
+        settings.interface()?
+    } else {
+        o.ifh.parse()?
     };
-    ed.set_interface(interface);
+    if !o.port.is_empty() {
+        interface.set_port(&o.port);
+    }
+    let mut ed = Environment::new().open(settings, interface)?;
 
     let to = out.clone();
     ed.on_progress(move |percent, info| {
@@ -313,13 +315,6 @@ fn run(o: &mut Options, out: &Output) -> ediabas::Result<bool> {
             to.line(&format!("Error occured: 0x{:08X} {}", e.0, e.description()));
         }
     });
-    if !o.port.is_empty() {
-        if let Some(i) = ed.interface_mut() {
-            i.set_connection(&o.port);
-        }
-    }
-    ed.set_config("EcuPath", Some(names::dir_name(&o.sgbd)));
-
     let mut stored: Vec<Results> = Vec::new();
     for job in &o.jobs {
         if job.is_empty() {
